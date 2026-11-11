@@ -399,6 +399,10 @@ impl Daemon {
         }
 
         let tunnel = self.dp.tunnels.entry(target).or_default();
+        if let Some(addr) = tunnel.path.release_unanswered_seen(now, timeout) {
+            log::info!(target: "tincd::net",
+                       "UDP probes to {target_name} at {addr} went unanswered; trying other addresses");
+        }
         let udp_confirmed = tunnel.path.confirmed();
 
         // Gratuitous keepalive: a type-2 reply at the largest
