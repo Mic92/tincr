@@ -448,6 +448,18 @@ impl PmtuState {
         out
     }
 
+    /// The MTU to act on. A stored `mtu` (kept across rediscovery, or
+    /// a relayed hint) yields to a larger measured `minmtu`; `0` still
+    /// means not discovered yet.
+    #[must_use]
+    pub(crate) fn effective_mtu(&self) -> u16 {
+        if self.mtu == 0 {
+            0
+        } else {
+            self.mtu.max(self.minmtu)
+        }
+    }
+
     /// UDP probe timeout. Idempotent on already-unconfirmed.
     pub(crate) fn on_udp_timeout(&mut self) {
         if self.udp_confirmed {
