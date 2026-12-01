@@ -1,4 +1,4 @@
-# treefmt-nix's rustfmt module passes `--edition 2024` (its default).
+# treefmt (nix/treefmt.nix) runs rustfmt with `--edition 2024`.
 # `cargo fmt` reads `edition = "2021"` from Cargo.toml. The two
 # disagree on import sort order (style_edition 2024 made the sort
 # case-insensitive; 2021 sorts capitals-first).

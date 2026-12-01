@@ -3,10 +3,6 @@
 
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
-    treefmt-nix = {
-      url = "github:numtide/treefmt-nix";
-      inputs.nixpkgs.follows = "nixpkgs";
-    };
     crane.url = "github:ipetkov/crane";
     fenix = {
       url = "github:nix-community/fenix";
@@ -18,7 +14,6 @@
     {
       self,
       nixpkgs,
-      treefmt-nix,
       crane,
       fenix,
     }:
@@ -40,7 +35,7 @@
             android_sdk.accept_license = true;
           };
         };
-      treefmt = eachSystem (_: pkgs: treefmt-nix.lib.evalModule pkgs ./nix/treefmt.nix);
+      treefmt = eachSystem (_: pkgs: pkgs.treefmt.withConfig ./nix/treefmt.nix);
     in
     {
       packages = eachSystem (
@@ -101,7 +96,7 @@
           inherit (self.packages.${system}) tincd tincd-c;
         in
         {
-          formatting = treefmt.${system}.config.build.check self;
+          formatting = treefmt.${system}.check self;
           inherit tincd;
           tincd-test = tincd.tests;
           clippy = tincd.clippy;
@@ -129,7 +124,7 @@
         }
       );
 
-      formatter = eachSystem (system: _: treefmt.${system}.config.build.wrapper);
+      formatter = treefmt;
 
       nixosModules.tincr = nixpkgs.lib.modules.importApply ./nix/module.nix { inherit crane; };
       darwinModules.tincr = nixpkgs.lib.modules.importApply ./nix/darwin-module.nix { inherit crane; };
