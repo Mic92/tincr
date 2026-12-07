@@ -384,34 +384,43 @@ fn register_listeners(
     for (i, l) in listeners.into_iter().enumerate() {
         #[expect(clippy::expect_used, reason = "at most MAXSOCKETS listeners")]
         let i = u8::try_from(i).expect("MAXSOCKETS fits u8");
-        ev.add(l.tcp_fd(), Io::Read, IoWhat::Tcp(i))
-            .map_err(|e| SetupError::io("register TCP listener with event loop", e))?;
-        ev.add(l.udp_fd(), Io::Read, IoWhat::Udp(i))
-            .map_err(|e| SetupError::io("register UDP listener with event loop", e))?;
-        // Linux: dup into `linux::Fast` (UDP_SEGMENT cmsg, one sendmsg per batch;
-        // kernel ≥4.18 assumed, ENOPROTOOPT panics with a clear message in
-        // `egress/linux.rs`). Elsewhere `Portable`. The listener keeps its fd for
-        // `recvmmsg`; the dup shares the file description, so bound addr and TOS carry
-        // over.
-        #[cfg(any(target_os = "linux", target_os = "android"))]
-        let egress: Box<dyn UdpEgress> = Box::new(
-            Fast::new(&l.udp).map_err(|e| SetupError::io("dup UDP socket for egress", e))?,
-        );
-        #[cfg(target_os = "macos")]
-        let egress: Box<dyn UdpEgress> = Box::new(
-            Fast::new(&l.udp).map_err(|e| SetupError::io("dup UDP socket for egress", e))?,
-        );
-        #[cfg(not(any(target_os = "linux", target_os = "android", target_os = "macos")))]
-        let egress: Box<dyn UdpEgress> = Box::new(
-            Portable::new(&l.udp).map_err(|e| SetupError::io("dup UDP socket for egress", e))?,
-        );
-        listener_slots.push(ListenerSlot {
-            listener: l,
-            last_tos: 0,
-            egress,
-        });
+        listener_slots.push(register_listener(i, l, ev)?);
     }
     Ok(listener_slots)
+}
+
+/// Register listener `i` on the event loop and wrap it into a `ListenerSlot`.
+pub(super) fn register_listener(
+    i: u8,
+    l: Listener,
+    ev: &mut EventLoop<IoWhat>,
+) -> Result<ListenerSlot, SetupError> {
+    if let Some(tcp) = l.tcp_fd() {
+        ev.add(tcp, Io::Read, IoWhat::Tcp(i))
+            .map_err(|e| SetupError::io("register TCP listener with event loop", e))?;
+    }
+    ev.add(l.udp_fd(), Io::Read, IoWhat::Udp(i))
+        .map_err(|e| SetupError::io("register UDP listener with event loop", e))?;
+    // Linux: dup into `linux::Fast` (UDP_SEGMENT cmsg, one sendmsg per batch;
+    // kernel ≥4.18 assumed, ENOPROTOOPT panics with a clear message in
+    // `egress/linux.rs`). Elsewhere `Portable`. The listener keeps its fd for
+    // `recvmmsg`; the dup shares the file description, so bound addr and TOS carry
+    // over.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    let egress: Box<dyn UdpEgress> =
+        Box::new(Fast::new(&l.udp).map_err(|e| SetupError::io("dup UDP socket for egress", e))?);
+    #[cfg(target_os = "macos")]
+    let egress: Box<dyn UdpEgress> =
+        Box::new(Fast::new(&l.udp).map_err(|e| SetupError::io("dup UDP socket for egress", e))?);
+    #[cfg(not(any(target_os = "linux", target_os = "android", target_os = "macos")))]
+    let egress: Box<dyn UdpEgress> = Box::new(
+        Portable::new(&l.udp).map_err(|e| SetupError::io("dup UDP socket for egress", e))?,
+    );
+    Ok(ListenerSlot {
+        listener: l,
+        last_tos: 0,
+        egress,
+    })
 }
 
 /// Parse `DNSAddress`/`DNSSuffix` into `DnsConfig`. Rust-only
@@ -702,6 +711,7 @@ impl DataPlane {
         Self {
             tunnels: IntHashMap::default(),
             choose_udp_x: 0,
+            send_fresh: false,
             compressor: compress::Compressor::new(),
             tx_priority: 0,
             tx_scratch: Vec::with_capacity(12 + usize::from(MTU) + tinc_sptps::DATAGRAM_OVERHEAD),

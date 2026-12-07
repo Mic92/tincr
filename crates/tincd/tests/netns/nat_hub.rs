@@ -13,7 +13,11 @@
 //! listener. `observer` learns both via gossip and must not dial the
 //! latter for leaf.
 
+use std::fs::File;
+use std::net::{SocketAddr, UdpSocket};
+use std::os::fd::AsRawFd;
 use std::process::{Command, Stdio};
+use std::thread;
 use std::time::Duration;
 
 use super::common::linux::{run_ip, run_ip_in};
@@ -289,5 +293,236 @@ fn wrong_peer_id_is_learnt_once() {
         log.matches("is hub instead of leaf").count(),
         1,
         "one rejected ID expected:\n{log}"
+    );
+}
+
+const UDP_CONFIRMED: u32 = 0x80;
+/// Where the home NAT maps `node_a`'s UDP: `HUB_PORT` there is taken.
+const REMAPPED_PORT: u16 = 1002;
+
+/// `status` of `peer` in `node`'s `dump nodes`.
+fn peer_status(node: &Node, peer: &str) -> Option<u32> {
+    node.ctl().dump(3).iter().find_map(|row| {
+        let f: Vec<&str> = row.strip_prefix("18 3 ")?.split_whitespace().collect();
+        (f.first() == Some(&peer)).then_some(())?;
+        u32::from_str_radix(f.get(10)?, 16).ok()
+    })
+}
+
+/// A UDP socket bound to `port` inside `ns`, after one datagram to `dst`.
+fn udp_sender_in(ns: &str, port: u16, dst: SocketAddr) -> UdpSocket {
+    let ns = File::open(format!("/run/netns/{ns}")).expect("open netns");
+    thread::spawn(move || {
+        // SAFETY: plain syscall on a valid fd; only this thread moves.
+        let rc = unsafe { libc::setns(ns.as_raw_fd(), libc::CLONE_NEWNET) };
+        assert_eq!(rc, 0, "setns: {}", std::io::Error::last_os_error());
+        let sock = UdpSocket::bind(("0.0.0.0", port)).expect("bind");
+        sock.send_to(b"container", dst).expect("send");
+        sock.set_nonblocking(true).unwrap();
+        sock
+    })
+    .join()
+    .expect("netns thread")
+}
+
+/// Sources of the datagrams queued on `sock`.
+fn drain_sources(sock: &UdpSocket) -> Vec<SocketAddr> {
+    let mut buf = [0u8; 2048];
+    std::iter::from_fn(|| sock.recv_from(&mut buf).ok().map(|(_, src)| src)).collect()
+}
+
+/// Both ends of `node_a` <-> `hub` share their public address with other
+/// tinc nodes on the same port:
+/// - home NAT: `stale_owner` has left but still owns `home:HUB_PORT`
+///   towards `hub` (`hub` probes `node_a` there, which keeps it alive), so
+///   `node_a`'s UDP leaves home from `REMAPPED_PORT`;
+/// - `hub`'s host masquerades a container keeping the source port, and
+///   the container's earlier UDP to `home:REMAPPED_PORT` owns that flow,
+///   so what `node_a` sends `hub` lands in the container.
+///
+/// Both ends must still confirm UDP.
+#[test]
+fn colliding_nat_mappings_on_both_ends() {
+    let test_name = "nat_hub::colliding_nat_mappings_on_both_ends";
+    if !enter_bwrap(test_name) {
+        return;
+    }
+    let tmp = TmpGuard::new("nathub", "collide");
+    let _netns = ["home", "node_a", "stale", "hub", "container"].map(ChildNetNs::new);
+    veth_pair(
+        ("node_a", "a-eth", "192.168.66.2/24"),
+        ("home", "h-a", "192.168.66.1/24"),
+    );
+    veth_pair(
+        ("stale", "s-eth", "192.168.67.2/24"),
+        ("home", "h-stale", "192.168.67.1/24"),
+    );
+    veth_pair(
+        ("container", "c-eth", "10.233.0.96/24"),
+        ("hub", "hub-c", "10.233.0.1/24"),
+    );
+    for (ns, wan, outer, inner) in [
+        ("home", "home-wan", "10.77.4.1/24", "10.77.4.2/24"),
+        ("hub", "hub-wan", "10.77.5.1/24", "10.77.5.2/24"),
+    ] {
+        let out = format!("o-{ns}");
+        run_ip(&["link", "add", &out, "type", "veth", "peer", "name", wan]);
+        run_ip(&["link", "set", wan, "netns", ns]);
+        run_ip(&["addr", "add", outer, "dev", &out]);
+        run_ip(&["link", "set", &out, "up"]);
+        run_ip_in(ns, &["addr", "add", inner, "dev", wan]);
+        run_ip_in(ns, &["link", "set", wan, "up"]);
+        run_ip_in(
+            ns,
+            &["route", "add", "default", "via", &outer.replace("/24", "")],
+        );
+    }
+    for (ns, gw) in [
+        ("node_a", "192.168.66.1"),
+        ("stale", "192.168.67.1"),
+        ("container", "10.233.0.1"),
+    ] {
+        run_ip_in(ns, &["route", "add", "default", "via", gw]);
+    }
+    fs::write("/proc/sys/net/ipv4/ip_forward", "1").unwrap();
+    for ns in ["home", "hub"] {
+        nsexec(ns, &["sh", "-c", "echo 1 > /proc/sys/net/ipv4/ip_forward"]);
+    }
+    // A home router: masquerade, nothing unsolicited reaches it.
+    let home_rules = format!(
+        "table inet nat {{\n\
+           chain postrouting {{\n\
+             type nat hook postrouting priority 100; policy accept;\n\
+             ip saddr 192.168.66.2 udp sport {HUB_PORT} oifname \"home-wan\" \
+               masquerade to :{REMAPPED_PORT}\n\
+             oifname \"home-wan\" masquerade\n\
+           }}\n\
+           chain input {{\n\
+             type filter hook input priority 0; policy accept;\n\
+             iifname \"home-wan\" drop\n\
+           }}\n\
+         }}\n"
+    );
+    // hub's host: containers go out masqueraded (source port kept).
+    let hub_rules = "table inet nat {\n\
+           chain postrouting {\n\
+             type nat hook postrouting priority 100; policy accept;\n\
+             ip saddr 10.233.0.0/24 oifname \"hub-wan\" masquerade\n\
+           }\n\
+         }\n";
+    let dir = tmp.path();
+    if !load_nft("home", test_name, &dir.join("home.nft"), &home_rules)
+        || !load_nft("hub", test_name, &dir.join("hub.nft"), hub_rules)
+    {
+        return;
+    }
+
+    let conf = "AutoConnect = no\nLocalDiscovery = no\nPingInterval = 1\n\
+                UDPDiscoveryTimeout = 3\nUDPDiscoveryKeepaliveInterval = 1\n\
+                UDPDiscoveryInterval = 1\n";
+    let node = |name, seed, ip: &str| {
+        let mut n = Node::new(dir, name, seed)
+            .with_conf(conf)
+            .iface("tinc0")
+            .subnet(&format!("{ip}/32"))
+            .log_level("tincd=info,tincd::net=debug");
+        n.port = HUB_PORT;
+        n
+    };
+    let mut hub = node("hub", 0x06, "10.42.1.3");
+    let mut node_a = node("node_a", 0x09, "10.42.1.1");
+    let mut stale_owner = node("stale_owner", 0x0a, "10.42.1.2");
+    hub.write_config_multi(&[&node_a, &stale_owner], &[]);
+    for (n, others) in [
+        (&node_a, [&hub, &stale_owner]),
+        (&stale_owner, [&hub, &node_a]),
+    ] {
+        n.write_config_multi(&others, &[]);
+        let path = n.confbase.join("tinc.conf");
+        let text = fs::read_to_string(&path).unwrap();
+        fs::write(path, text + "ConnectTo = hub\n").unwrap();
+        set_address(n, &hub, "10.77.5.2", HUB_PORT);
+    }
+    let start = |n: &mut Node, ns: &str, ip: &str| {
+        run_ip_in(ns, &["tuntap", "add", "mode", "tun", "name", "tinc0"]);
+        start_in(n, Some(ns));
+        run_ip_in(ns, &["addr", "add", &format!("{ip}/24"), "dev", "tinc0"]);
+        run_ip_in(ns, &["link", "set", "tinc0", "up"]);
+    };
+    // Data starts the tunnel; UDP probing follows it.
+    let ping = |ns: &str| {
+        Command::new("ip")
+            .args([
+                "netns",
+                "exec",
+                ns,
+                "ping",
+                "-c",
+                "1",
+                "-W",
+                "1",
+                "10.42.1.3",
+            ])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .expect("spawn ping");
+    };
+    let confirmed = |a: &Node, b: &str| peer_status(a, b).is_some_and(|s| s & UDP_CONFIRMED != 0);
+    start(&mut hub, "hub", "10.42.1.3");
+
+    // stale_owner's UDP takes `home:HUB_PORT` towards hub.
+    start(&mut stale_owner, "stale", "10.42.1.2");
+    let stale_up = try_poll(Duration::from_secs(20), || {
+        ping("stale");
+        (confirmed(&hub, "stale_owner") && confirmed(&stale_owner, "hub")).then_some(())
+    });
+    // It leaves without a word: the mapping stays, its inbound UDP vanishes.
+    let stale_log = stale_owner.stop();
+    let silent = format!(
+        "table inet f {{\n\
+           chain input {{\n\
+             type filter hook input priority 0; policy drop;\n\
+             udp dport {HUB_PORT} counter drop\n\
+           }}\n\
+         }}\n"
+    );
+    assert!(load_nft(
+        "stale",
+        test_name,
+        &dir.join("stale.nft"),
+        &silent
+    ));
+    assert!(
+        stale_up.is_some(),
+        "stale_owner never confirmed UDP\n{stale_log}\n{}",
+        hub.stop()
+    );
+
+    // The container's UDP takes `hub:HUB_PORT` <-> `home:REMAPPED_PORT`.
+    let home_remapped = SocketAddr::from(([10, 77, 4, 2], REMAPPED_PORT));
+    let container = udp_sender_in("container", HUB_PORT, home_remapped);
+
+    start(&mut node_a, "node_a", "10.42.1.1");
+    let up = try_poll(Duration::from_secs(30), || {
+        ping("node_a");
+        (confirmed(&node_a, "hub") && confirmed(&hub, "node_a")).then_some(())
+    });
+    let views = (peer_status(&node_a, "hub"), peer_status(&hub, "node_a"));
+    let to_container = drain_sources(&container);
+    let to_stale = Command::new("ip")
+        .args(["netns", "exec", "stale", "nft", "list", "ruleset"])
+        .output()
+        .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+        .unwrap_or_default();
+    let hub_log = hub.stop();
+    let logs = format!(
+        "=== node_a ===\n{}\n=== hub ===\n{hub_log}\n=== stale_owner ===\n{stale_log}\n\
+         === container received from ===\n{to_container:?}\n=== stale_owner's nft ===\n{to_stale}",
+        node_a.stop()
+    );
+    assert!(
+        up.is_some(),
+        "no UDP between node_a and hub (node_a, hub status: {views:?})\n{logs}"
     );
 }

@@ -37,6 +37,10 @@ pub(crate) struct DataPlane {
     /// a strict cycle. One global counter, not per-node.
     pub choose_udp_x: u8,
 
+    /// Transient: set around a probe from the fresh-port socket in
+    /// `try_udp`, read by `choose_udp_address`.
+    pub send_fresh: bool,
+
     /// `compression.h` state. Persistent compress/decompress
     /// dictionaries. `Compressor::new()` does the setup;
     /// adding persistent `z_stream` state doesn't churn wire-up sites.

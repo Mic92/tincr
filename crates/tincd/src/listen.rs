@@ -188,8 +188,8 @@ pub(crate) struct Listener {
     #[cfg_attr(not(test), expect(dead_code))]
     pub bindto: bool,
     /// TCP listener, accepting peer conns. `Socket` owns the fd; Drop
-    /// closes.
-    pub tcp: Socket,
+    /// closes. `None` for a fresh-port UDP socket ([`open_fresh_udp`]).
+    pub tcp: Option<Socket>,
     /// UDP socket, receives VPN packets.
     pub udp: Socket,
     /// The local bound address. `SocketAddr` not `SockAddr` — we know
@@ -200,8 +200,8 @@ pub(crate) struct Listener {
 impl Listener {
     /// Borrowed TCP listener fd for `EventLoop::add`.
     #[must_use]
-    pub(crate) fn tcp_fd(&self) -> BorrowedFd<'_> {
-        self.tcp.as_fd()
+    pub(crate) fn tcp_fd(&self) -> Option<BorrowedFd<'_>> {
+        self.tcp.as_ref().map(AsFd::as_fd)
     }
 
     /// Borrowed UDP socket fd for `EventLoop::add`.
@@ -381,7 +381,7 @@ pub(crate) fn adopt_listeners_from(
         // `bindto = false`: see fn doc.
         listeners.push(Listener {
             bindto: false,
-            tcp,
+            tcp: Some(tcp),
             udp,
             local,
         });
@@ -400,6 +400,29 @@ pub(crate) fn adopt_listeners(n: usize, opts: &SockOpts) -> io::Result<Vec<Liste
     /// `SD_LISTEN_FDS_START`. systemd passes fds starting at 3.
     const SD_LISTEN_FDS_START: RawFd = 3;
     adopt_listeners_from(SD_LISTEN_FDS_START, n, opts)
+}
+
+/// A UDP socket on `like`'s address with a fresh ephemeral port and the
+/// listeners' sockopts, no TCP side: a source port no NAT on the way has
+/// a mapping for yet.
+///
+/// # Errors
+/// `socket`/`bind`.
+pub(crate) fn open_fresh_udp(like: &Listener, opts: &SockOpts) -> io::Result<Listener> {
+    let v6only = like.local.is_ipv4() || like.udp.only_v6().unwrap_or(true);
+    let opts = SockOpts {
+        shard_group: false,
+        ..opts.clone()
+    };
+    let addr = SocketAddr::new(like.local.ip(), 0);
+    let udp = setup_udp(&SockAddr::from(addr), &opts, v6only)?;
+    let local = udp.local_addr()?.as_socket().unwrap_or(addr);
+    Ok(Listener {
+        bindto: false,
+        tcp: None,
+        udp,
+        local,
+    })
 }
 
 /// Open one UDP socket: like TCP without `listen`, plus broadcast
@@ -583,7 +606,7 @@ fn open_one(
 
     Some(Listener {
         bindto,
-        tcp,
+        tcp: Some(tcp),
         udp,
         local,
     })

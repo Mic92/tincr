@@ -131,6 +131,16 @@ one extra hop.
    peer's host file. `tinc info PEER` shows `Options: tcponly` /
    `indirect` when set.
 
+5. **Your NAT mapping towards the peer belongs to someone else** -
+   another node behind the same NAT (or a container masqueraded
+   behind the peer's host) on the same `Port`, or a stale mapping a
+   departed device left behind. Your probes then land elsewhere.
+   After `UDPDiscoveryTimeout` without an answer, tincd also probes
+   from a fresh ephemeral port (INFO `Probing unanswered peers from
+   fresh UDP port ...`), which gets new mappings on every NAT. If
+   that confirms, the peer's `tinc info` shows that port as your
+   address.
+
 **Fix** - open UDP `Port` inbound, enable `UPnP = yes` if behind a
 consumer router, or accept TCP relay for that peer. For the
 asymmetric case there is nothing to fix on the tincd side.
