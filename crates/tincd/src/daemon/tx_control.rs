@@ -5,7 +5,8 @@
 #![forbid(unsafe_code)]
 
 use super::net::TunnelSendOutcome;
-use super::{ConnId, Daemon, PKT_PROBE};
+use super::{ConnId, Daemon, PKT_PROBE, setup};
+use crate::listen::{self, Listener};
 use crate::underlay::UnderlayAddr;
 
 use std::net::SocketAddr;
@@ -399,6 +400,7 @@ impl Daemon {
         }
 
         let tunnel = self.dp.tunnels.entry(target).or_default();
+        let stuck = tunnel.path.unanswered_for(now, timeout);
         let udp_confirmed = tunnel.path.confirmed();
 
         // Gratuitous keepalive: a type-2 reply at the largest
@@ -464,6 +466,17 @@ impl Daemon {
                         t.status.send_locally = false;
                     }
                 }
+            }
+            // Unanswered for a whole timeout: whoever gets what our port's
+            // NAT mappings towards the peer carry (a stale mapping, another
+            // node behind either NAT on the same port), it isn't the peer.
+            // A fresh source port gets fresh mappings on every NAT.
+            if stuck && self.open_fresh_udp() {
+                self.dp.send_fresh = true;
+                let fresh = self.send_udp_probe(target, target_name, pmtu::MIN_PROBE_SIZE);
+                self.dp.send_fresh = false;
+                nw |= fresh.needs_write;
+                sent |= fresh.udp_sent;
             }
             if let Some(t) = self.dp.tunnels.get_mut(&target) {
                 t.path
@@ -549,6 +562,58 @@ impl Daemon {
         *self.last_routes.get(nid.0 as usize)?
     }
 
+    /// [`Self::choose_path_address`], sent from the fresh-port socket of
+    /// the address's family while `dp.send_fresh` is set.
+    pub(super) fn choose_udp_address(&mut self, to_nid: NodeId) -> Option<(SocketAddr, u8)> {
+        let (addr, sock) = self.choose_path_address(to_nid)?;
+        let fresh = self
+            .dp
+            .send_fresh
+            .then(|| {
+                self.listeners.iter().position(|s| {
+                    s.listener.tcp.is_none() && s.listener.local.is_ipv4() == addr.is_ipv4()
+                })
+            })
+            .flatten()
+            .and_then(|i| u8::try_from(i).ok());
+        Some((addr, fresh.unwrap_or(sock)))
+    }
+
+    /// Opens a fresh-port UDP socket per listener address family, once.
+    /// Returns whether any is open.
+    fn open_fresh_udp(&mut self) -> bool {
+        if self.listeners.iter().any(|s| s.listener.tcp.is_none()) {
+            return true;
+        }
+        let mut opened: Vec<Listener> = Vec::new();
+        for slot in &self.listeners {
+            let v4 = slot.listener.local.is_ipv4();
+            if opened.iter().any(|l| l.local.is_ipv4() == v4) {
+                continue;
+            }
+            match listen::open_fresh_udp(&slot.listener, &self.settings.sockopts) {
+                Ok(l) => opened.push(l),
+                Err(e) => log::warn!(target: "tincd::net",
+                                     "Fresh UDP port on {}: {e}", slot.listener.local.ip()),
+            }
+        }
+        for l in opened {
+            let Ok(i) = u8::try_from(self.listeners.len()) else {
+                break;
+            };
+            let local = l.local;
+            match setup::register_listener(i, l, &mut self.ev) {
+                Ok(slot) => {
+                    log::info!(target: "tincd::net",
+                               "Probing unanswered peers from fresh UDP port {local}");
+                    self.listeners.push(slot);
+                }
+                Err(e) => log::warn!(target: "tincd::net", "Fresh UDP port {local}: {e}"),
+            }
+        }
+        self.listeners.iter().any(|s| s.listener.tcp.is_none())
+    }
+
     /// Three modes: `send_locally` → `choose_local` from `edge_addrs`
     /// [2,3]; `udp_confirmed` → stashed addr; otherwise 1-in-3 cycle:
     /// 2 of 3 calls explore an edge addr, 3rd uses reflexive — probes
@@ -556,9 +621,15 @@ impl Daemon {
     ///
     /// `adapt_socket` folded in (dual-stack: v6 target needs v6 socket).
     /// `&mut self` for the cycle counter.
-    pub(super) fn choose_udp_address(&mut self, to_nid: NodeId) -> Option<(SocketAddr, u8)> {
+    fn choose_path_address(&mut self, to_nid: NodeId) -> Option<(SocketAddr, u8)> {
         let listener_addrs: Vec<SocketAddr> =
             self.listeners.iter().map(|s| s.listener.local).collect();
+        // Fresh-port sockets come last. Only the path they confirmed uses them.
+        let n_listen = self
+            .listeners
+            .iter()
+            .take_while(|s| s.listener.tcp.is_some())
+            .count();
 
         let send_locally = self
             .dp
@@ -574,8 +645,9 @@ impl Daemon {
                 .filter_map(|&eid| self.edge_local_addr(eid))
                 .map(UnderlayAddr::get)
                 .collect();
+            let listen_addrs = listener_addrs.get(..n_listen).unwrap_or_default();
             if let Some((addr, sock)) =
-                local_addr::choose_local(&candidates, &mut os_rng(), &listener_addrs)
+                local_addr::choose_local(&candidates, &mut os_rng(), listen_addrs)
             {
                 return Some((addr, sock));
             }
@@ -628,7 +700,7 @@ impl Daemon {
             .get();
         // Exploring: any listener may be the one the peer can reach.
         #[expect(clippy::cast_possible_truncation)] // ≤ MAXSOCKETS
-        let any = (os_rng().next_u32() as usize % listener_addrs.len().max(1)) as u8;
+        let any = (os_rng().next_u32() as usize % n_listen.max(1)) as u8;
         let sock = local_addr::adapt_socket(&addr, any, &listener_addrs);
         Some((addr, sock))
     }

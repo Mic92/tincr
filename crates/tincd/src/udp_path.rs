@@ -180,6 +180,17 @@ impl UdpPath {
         }
     }
 
+    /// Unconfirmed, and our probes went unanswered for `timeout`.
+    #[must_use]
+    pub(crate) fn unanswered_for(&self, now: Instant, timeout: Duration) -> bool {
+        !self.confirmed()
+            && self
+                .pmtu
+                .as_ref()
+                .and_then(|p| p.unanswered_since)
+                .is_some_and(|t| now.saturating_duration_since(t) >= timeout)
+    }
+
     /// Gossip or relay hints can't displace a confirmed or seen address,
     /// which stops forged `REQ_KEY`s redirecting traffic.
     pub(crate) fn on_addr_hint(&mut self, addr: UnderlayAddr) -> bool {
