@@ -8,11 +8,15 @@
 //! regressions should be a new scenario here, not a new file.
 
 use std::fmt;
+use std::fs;
+use std::path::Path;
 use std::time::Duration;
 
 use super::common::linux::run_ip;
 use super::common::{TmpGuard, node_status, try_poll};
-use super::rig::{Node, TunPair, enter_netns, iptables, node_pmtu, ping, ping_once, ping_received};
+use super::rig::{
+    Node, TunPair, enter_netns, iptables, node_pmtu, ping, ping_once, ping_received, xtables,
+};
 
 /// `node_status` bit: UDP to this node is confirmed.
 const UDP_CONFIRMED: u32 = 0x80;
@@ -375,6 +379,99 @@ fn unreachable_falls_back_to_tcp() {
         "unconfirmed UDP must imply minmtu 0: status {status:#x} pmtu {pmtu:?}"
     );
     assert!(recovered.is_some(), "UDP never re-confirmed\n{logs}");
+}
+
+/// `op` (`-I`/`-D`) rules dropping UDP between ports `a` and `b`.
+fn drop_udp_between(bin: &str, op: &str, a: u16, b: u16) -> bool {
+    let (a, b) = (a.to_string(), b.to_string());
+    [(&a, &b), (&b, &a)].iter().all(|(sport, dport)| {
+        xtables(
+            bin,
+            &[
+                op, "INPUT", "-p", "udp", "--sport", sport, "--dport", dport, "-j", "DROP",
+            ],
+        )
+    })
+}
+
+fn replace_in(path: &Path, from: &str, to: &str) {
+    fs::write(path, fs::read_to_string(path).unwrap().replace(from, to)).unwrap();
+}
+
+/// Address `node` has confirmed UDP to `peer` at.
+fn confirmed_at(node: &Node, peer: &str) -> Option<String> {
+    let rows = node.ctl().dump(3);
+    (node_status(&rows, peer)? & UDP_CONFIRMED != 0).then_some(())?;
+    rows.iter().find_map(|row| {
+        let mut fields = row.strip_prefix("18 3 ")?.split_whitespace();
+        (fields.next()? == peer).then(|| fields.nth(1).map(str::to_owned))?
+    })
+}
+
+/// A confirmed UDP path whose address dies silently must not pin both
+/// ends to it while another address works. alice dials relay over IPv4
+/// and bob over IPv6, so their edges advertise `127.0.0.1` and `::1`.
+/// They first confirm each other over IPv6; then IPv6 UDP between them
+/// dies and IPv4 opens, and bob must find alice's IPv4 edge address
+/// again instead of probing only the dead `::1` one.
+#[test]
+fn dead_seen_address_is_released() {
+    let Some(netns) = enter_netns("udp_path::dead_seen_address_is_released") else {
+        return;
+    };
+    let tmp = tmp!("deadseen");
+    let conf = "AutoConnect = no\nLocalDiscovery = no\nPingInterval = 1\n\
+                UDPDiscoveryTimeout = 3\nUDPDiscoveryKeepaliveInterval = 1\n\
+                UDPDiscoveryInterval = 1\n";
+    let TunPair {
+        netns,
+        mut alice,
+        mut bob,
+    } = TunPair::new(netns, &tmp, conf);
+    let (a, b) = (alice.reserve_port(), bob.reserve_port());
+    let mut relay = Node::new(tmp.path(), "relay", 0xCC).with_conf(conf);
+    // `write_config_multi` pins IPv4.
+    let dual_stack = |node: &Node| replace_in(&node.confbase.join("tinc.conf"), "= ipv4", "= any");
+    relay.write_config_multi(&[&alice, &bob], &[]);
+    dual_stack(&relay);
+    relay.start();
+    alice.write_config_multi(&[&relay, &bob], &[&relay]);
+    bob.write_config_multi(&[&relay, &alice], &[&relay]);
+    dual_stack(&alice);
+    dual_stack(&bob);
+    replace_in(&bob.confbase.join("hosts/relay"), "127.0.0.1", "::1");
+    if !drop_udp_between("iptables", "-I", a, b) {
+        relay.stop();
+        return;
+    }
+    bob.start();
+    alice.start();
+    netns.place_devices();
+    let pair = TunPair { netns, alice, bob };
+    pair.wait_reachable();
+
+    let v6 = Some("::1".to_owned());
+    let over_v6 = try_poll(Duration::from_secs(15), || {
+        ping_once("10.42.0.2");
+        (confirmed_at(&pair.alice, "bob") == v6 && confirmed_at(&pair.bob, "alice") == v6)
+            .then_some(())
+    });
+
+    assert!(drop_udp_between("iptables", "-D", a, b));
+    assert!(drop_udp_between("ip6tables", "-I", a, b));
+
+    // Pings ride relay meanwhile and are what drives probing.
+    let recovered = try_poll(Duration::from_secs(30), || {
+        ping_once("10.42.0.2");
+        (confirmed_at(&pair.alice, "bob").is_some()
+            && confirmed_at(&pair.bob, "alice").as_deref() == Some("127.0.0.1"))
+        .then_some(())
+    });
+    let relay = relay.stop();
+    let (alice, bob) = pair.finish();
+    let logs = Logs { alice, bob, relay };
+    assert!(over_v6.is_some(), "no IPv6 UDP path to start from\n{logs}");
+    assert!(recovered.is_some(), "bob never left `::1`\n{logs}");
 }
 
 #[test]

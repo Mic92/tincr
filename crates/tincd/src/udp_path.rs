@@ -180,6 +180,26 @@ impl UdpPath {
         }
     }
 
+    /// A seen address proves only the peer→us leg. Once probes to it
+    /// went unanswered for `timeout` it is demoted to a hint, so edge
+    /// addresses are explored and other hints may replace it.
+    pub(crate) fn release_unanswered_seen(
+        &mut self,
+        now: Instant,
+        timeout: Duration,
+    ) -> Option<SocketAddr> {
+        let Endpoint::Seen { addr, .. } = self.endpoint else {
+            return None;
+        };
+        let p = self.pmtu.as_mut().filter(|p| !p.udp_confirmed)?;
+        if now.saturating_duration_since(p.unanswered_since?) < timeout {
+            return None;
+        }
+        p.unanswered_since = None;
+        self.endpoint = Endpoint::Hint(addr);
+        Some(addr.get())
+    }
+
     /// Gossip or relay hints can't displace a confirmed or seen address,
     /// which stops forged `REQ_KEY`s redirecting traffic.
     pub(crate) fn on_addr_hint(&mut self, addr: UnderlayAddr) -> bool {
@@ -324,6 +344,25 @@ mod tests {
         p.on_unreachable(Some(addr("192.0.2.1:655")), now, Duration::ZERO);
         assert!(p.on_addr_hint(ua("198.51.100.7:655")));
         assert_eq!(p.minmtu(), 0);
+    }
+
+    #[test]
+    fn unanswered_seen_addr_is_released() {
+        let now = Instant::now();
+        let timeout = Duration::from_secs(30);
+        let seen = addr("192.0.2.1:655");
+        let mut p = UdpPath::default();
+        p.on_authenticated_rx(ua("192.0.2.1:655"), 0, now);
+        p.pmtu_mut(now).on_udp_probe_attempt(now, true);
+        assert_eq!(p.release_unanswered_seen(now + timeout / 2, timeout), None);
+        assert!(!p.on_addr_hint(ua("198.51.100.7:655")));
+
+        assert_eq!(
+            p.release_unanswered_seen(now + timeout, timeout),
+            Some(seen)
+        );
+        assert_eq!(p.addr(), Some(seen));
+        assert!(p.on_addr_hint(ua("198.51.100.7:655")));
     }
 
     #[test]

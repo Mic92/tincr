@@ -13,13 +13,15 @@ use std::path::Path;
 /// Run `iptables ARGS`. Returns `false` (after a `SKIP:` line) if it fails,
 /// e.g. no `ip_tables` module on the host.
 pub(crate) fn iptables(args: &[&str]) -> bool {
-    let out = Command::new("iptables")
-        .args(args)
-        .output()
-        .expect("spawn iptables");
+    xtables("iptables", args)
+}
+
+/// `bin` is `iptables` or `ip6tables`.
+pub(crate) fn xtables(bin: &str, args: &[&str]) -> bool {
+    let out = Command::new(bin).args(args).output().expect("spawn");
     if !out.status.success() {
         eprintln!(
-            "SKIP: iptables {args:?}: {}",
+            "SKIP: {bin} {args:?}: {}",
             String::from_utf8_lossy(&out.stderr).trim()
         );
     }
