@@ -49,6 +49,7 @@ use crate::shard::runtime::{ShardRuntime, resolve as resolve_shards};
 use crate::subnet_tree::SubnetTree;
 
 use super::DataPlane;
+use super::dns_forward::DnsForward;
 use super::intervals::HOUSEKEEP_SWEEP;
 use super::intervals::PERIODIC_TICK;
 use super::ondemand::OnDemand;
@@ -60,7 +61,7 @@ use super::{Daemon, IoWhat, ListenerSlot, SetupError, SignalWhat, TimerWhat, net
 use crate::bgresolve::DnsWorker;
 use crate::control::BindError;
 use crate::daemon::Bound;
-use crate::dns::DnsConfig;
+use crate::dns::{self, DnsConfig};
 use crate::egress::TxBatch;
 #[cfg(any(target_os = "linux", target_os = "android"))]
 use crate::egress::linux::Fast;
@@ -463,13 +464,32 @@ pub(super) fn read_daemon_config(
     Ok((config, name, hosts))
 }
 
-pub(super) fn load_aliases(hosts: &HostDirs) -> HashMap<String, String> {
+/// What the DNS stub reads from hosts/: `Alias =` lines (lowercased alias →
+/// node) and host-prefix `Subnet =` lines (lowercased node → subnets).
+pub(super) type HostNames = (HashMap<String, String>, HashMap<String, Vec<Subnet>>);
+
+pub(super) fn load_host_names(hosts: &HostDirs) -> HostNames {
     let nodes = hosts.names().unwrap_or_default();
     let mut aliases = HashMap::new();
+    let mut subnets = HashMap::new();
     for node in &nodes {
-        for e in keys::read_host_config(hosts, node).lookup("Alias") {
+        let host = keys::read_host_config(hosts, node);
+        let own: Vec<Subnet> = host
+            .lookup("Subnet")
+            .filter_map(|e| e.get_str().parse().ok())
+            .filter(|s| {
+                matches!(
+                    s,
+                    Subnet::V4 { prefix: 32, .. } | Subnet::V6 { prefix: 128, .. }
+                )
+            })
+            .collect();
+        if !own.is_empty() {
+            subnets.insert(node.to_ascii_lowercase(), own);
+        }
+        for e in host.lookup("Alias") {
             let alias = e.value.trim_matches('.').to_ascii_lowercase();
-            let problem = if alias.is_empty() || alias.contains('.') {
+            let problem = if !dns::valid_alias(&alias) {
                 "invalid"
             } else if nodes.iter().any(|n| n.eq_ignore_ascii_case(&alias)) {
                 "shadows a node name"
@@ -486,7 +506,7 @@ pub(super) fn load_aliases(hosts: &HostDirs) -> HashMap<String, String> {
                        "hosts/{node}: Alias = {}: {problem}, ignored", e.value);
         }
     }
-    aliases
+    (aliases, subnets)
 }
 
 fn load_dns_config(
@@ -520,16 +540,28 @@ fn load_dns_config(
                          .chain(a6.map(|a| a.to_string()))
                          .collect::<Vec<_>>()
                          .join(" + "));
-            let aliases = load_aliases(hosts);
+            let (aliases, host_subnets) = load_host_names(hosts);
             if !aliases.is_empty() {
                 log::info!(target: "tincd::dns", "{} aliases loaded", aliases.len());
             }
-            Ok(Some(DnsConfig {
+            let mut cfg = DnsConfig {
                 dns_addr4: a4,
                 dns_addr6: a6,
                 suffix,
                 aliases,
-            }))
+                forward: Vec::new(),
+                hosts: host_subnets,
+            };
+            let forward: Vec<&str> = config
+                .lookup("DNSForward")
+                .map(tinc_conf::Entry::get_str)
+                .collect();
+            cfg.set_forward(&forward).map_err(|bad| {
+                SetupError::Config(format!(
+                    "DNSForward = {bad}: not an IP[:port] other than DNSAddress"
+                ))
+            })?;
+            Ok(Some(cfg))
         }
         (true, None) => Err(SetupError::Config(
             "DNSAddress set but DNSSuffix missing".into(),
@@ -949,6 +981,7 @@ impl Daemon {
             mac_cap_warned: false,
             age_subnets_timer: None,
             dns,
+            dns_fwd: DnsForward::default(),
             settings,
             // Set true by `device_enable()` after this struct is
             // built (when `!device_standby`); else false until the
@@ -1147,15 +1180,21 @@ mod tests {
             "Alias = web\nAlias = bob\nAlias = Db\n",
         )
         .unwrap();
-        fs::write(hosts.join("bob"), "Alias = db\nAlias = mail\n").unwrap();
+        fs::write(
+            hosts.join("bob"),
+            "Alias = db\nAlias = mail\nAlias = Cache.Bob.\nAlias = no..pe\n",
+        )
+        .unwrap();
 
-        let a = load_aliases(&HostDirs::new(dir.path(), None));
+        let (a, _) = load_host_names(&HostDirs::new(dir.path(), None));
         // node name wins, duplicate goes to sorted-first alice
         assert_eq!(a.get("web").unwrap(), "alice");
         assert_eq!(a.get("db").unwrap(), "alice");
         assert_eq!(a.get("mail").unwrap(), "bob");
+        // dotted, lowercased and trimmed; an empty label is rejected
+        assert_eq!(a.get("cache.bob").unwrap(), "bob");
         assert!(!a.contains_key("bob"));
-        assert_eq!(a.len(), 3);
+        assert_eq!(a.len(), 4);
     }
 
     /// Serve one fd via `SCM_RIGHTS`, like the app after `establish()`.

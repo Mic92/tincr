@@ -5,15 +5,16 @@ use std::io::Write;
 use std::path::Path;
 use std::thread;
 
-/// Round-trip through `from_i32`. Unknown → None.
+/// Round-trip every defined request through `from_i32`; the first
+/// undefined one, negatives and far-out values are `None`.
 #[test]
 fn request_from_i32() {
-    for i in 0..17 {
+    for i in 0..=17 {
         let r = CtlRequest::from_i32(i).unwrap();
         assert_eq!(r as i32, i);
     }
     assert_eq!(CtlRequest::from_i32(-1), None);
-    assert_eq!(CtlRequest::from_i32(17), None);
+    assert_eq!(CtlRequest::from_i32(18), None);
     assert_eq!(CtlRequest::from_i32(999), None);
 }
 

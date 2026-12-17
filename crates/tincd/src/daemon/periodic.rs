@@ -630,7 +630,7 @@ impl Daemon {
         self.settings = settings;
 
         if let Some(dns) = &mut self.dns {
-            dns.aliases = setup::load_aliases(&self.hosts);
+            (dns.aliases, dns.hosts) = setup::load_host_names(&self.hosts);
         }
 
         // Operator may have run `tinc invite` since boot.

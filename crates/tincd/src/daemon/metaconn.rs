@@ -22,6 +22,7 @@ use crate::{invitation_serve, socks};
 
 use crate::addrcache::AddressCache;
 use crate::dispatch::REQ_DISCONNECT;
+use crate::dispatch::REQ_DNS_FORWARD;
 use crate::dispatch::REQ_DUMP_CONNECTIONS;
 use crate::dispatch::REQ_DUMP_EDGES;
 use crate::dispatch::REQ_DUMP_NODES;
@@ -184,6 +185,7 @@ impl Daemon {
                 | DispatchResult::Log(_)
                 | DispatchResult::Pcap(_)
                 | DispatchResult::LookupAddr(_)
+                | DispatchResult::DnsForward(_)
                 | DispatchResult::SetDebug(_) => {
                     unreachable!("Dump/Reload variants rewritten inline above")
                 }
@@ -411,6 +413,17 @@ impl Daemon {
                     .into_iter()
                     .collect();
                 self.ctl_send_dump(id, rows, REQ_LOOKUP_ADDR)
+            }
+            DispatchResult::DnsForward(values) => {
+                let result = match self.set_dns_forward(&values) {
+                    None => -2,
+                    Some(Err(bad)) => {
+                        log::warn!(target: "tincd::dns", "DNSForward = {bad}: not an IP[:port] other than DNSAddress");
+                        -1
+                    }
+                    Some(Ok(())) => 0,
+                };
+                self.ctl_ack(id, REQ_DNS_FORWARD, result)
             }
             DispatchResult::DumpTraffic => {
                 let rows = self.dump_traffic_rows();
