@@ -28,6 +28,9 @@ android {
     }
     kotlinOptions.jvmTarget = "17"
 
+    // lintVital needs lint-gradle, which the offline lockfile lacks.
+    lint.checkReleaseBuilds = false
+
     // The main app's two-node test mesh (keys, hosts, configs).
     sourceSets["androidTest"].assets.srcDir("../../android/app/src/androidTest/assets")
 }
