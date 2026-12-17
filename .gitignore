@@ -29,3 +29,7 @@ android/**/build/
 android/app/src/main/jniLibs/
 android/.gradle/
 android/local.properties
+tincr-mobile/**/build/
+tincr-mobile/app/src/main/jniLibs/
+tincr-mobile/.gradle/
+tincr-mobile/local.properties
