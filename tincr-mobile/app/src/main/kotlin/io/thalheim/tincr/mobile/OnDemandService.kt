@@ -192,6 +192,11 @@ class OnDemandService : VpnService() {
             .setMtu(config.mtu)
             // tincd runs under our UID. Its own sockets must not loop into the tun.
             .addDisallowedApplication(packageName)
+            // Only the mesh routes go through the tun, so apps may still bind
+            // to a network below it. Wireless Android Auto must: it talks to
+            // the car's hotspot, which has no internet, and fails with
+            // "Communication error 21" when the VPN forbids that.
+            .allowBypass()
             .apply {
                 config.addresses.forEach { addAddress(it.address, it.prefix) }
                 config.routes.forEach { addRoute(it.address, it.prefix) }
