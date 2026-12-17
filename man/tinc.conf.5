@@ -233,6 +233,41 @@ that answers
 from the subnet table.
 .It Va DNSSuffix Li = Ar DOMAIN Bq tincr extension
 Zone suffix for the stub resolver.
+.It Va OnDemand Li = yes | no Pq no Bq tincr extension
+Dial
+.Va ConnectTo
+peers only when the device has a unicast packet for the VPN, and hold
+packets that have no route or tunnel key yet (up to 10 seconds) instead
+of answering them with ICMP unreachable.
+On waking all
+.Va ConnectTo
+peers are dialled at once; the first to complete the handshake (the
+closest, e.g. one on the local network) is kept and the others are
+dropped, so there is a single meta connection.
+Data still goes directly over UDP to its destination wherever possible.
+If that connection fails, all peers are raced again.
+After
+.Va IdleTimeout
+seconds without directed unicast traffic all meta connections are closed and no
+timers stay armed, so an idle daemon causes no wakeups and no packets.
+Traffic towards a sleeping node does not wake it.
+Router mode only; implies
+.Va Shards
+= 1 unless set.
+Combine with
+.Va AutoConnect
+= no.
+.It Va IdleTimeout Li = Ar SECONDS Pq 300 Bq tincr extension
+Seconds without directed unicast traffic, in either direction, after
+which an
+.Va OnDemand
+daemon goes back to sleep.
+Packets from the device count, and packets from peers addressed to one of
+this node's subnets.
+Multicast and broadcast (224.0.0.0/4, 255.255.255.255, the broadcast
+address of a known subnet, ff00::/8) and IPv6 link-local never count
+and never wake the daemon, so discovery chatter on the mesh cannot keep
+it awake.
 .El
 .Ss Accepted but ignored
 The following server variables are recognised by the parser for

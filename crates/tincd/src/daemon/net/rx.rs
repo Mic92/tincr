@@ -1,4 +1,5 @@
 use super::super::Daemon;
+use super::super::ondemand::LOG_TARGET as ONDEMAND_LOG;
 use super::{PUNT_DRAIN_CAP, UDP_RX_BATCH, UDP_RX_BUFSZ, UdpRxBatch, ss_to_std};
 #[cfg(not(any(target_os = "linux", target_os = "android")))]
 use nix::sys::socket::{SockaddrStorage as NixSS, recvfrom};
@@ -82,6 +83,16 @@ impl Daemon {
         if self.underlay(peer).is_none() {
             log::info!(target: "tincd::conn",
                        "Refusing connection from {peer}: address is inside the VPN");
+            return; // `sock` drops → close
+        }
+
+        // An `OnDemand` daemon wakes only for its own device's traffic. A
+        // peer holding an outgoing slot to us (its `AutoConnect` picked us
+        // while awake) redials the moment our idle close drops it; waking
+        // for that would undo every sleep.
+        if self.ondemand.as_ref().is_some_and(|od| od.asleep) {
+            log::info!(target: ONDEMAND_LOG,
+                       "Refusing connection from {peer}: asleep");
             return; // `sock` drops → close
         }
 
@@ -284,6 +295,9 @@ impl Daemon {
                 && let Some(frame) = rx_fast_scratch.get_mut(..len)
             {
                 target.handles.stats.add_in(1, len as u64);
+                if self.ondemand.is_some() {
+                    self.ondemand_inbound(frame);
+                }
                 // Consumed; the replay window advanced so the slow path won't see it. GRO
                 // offer or TUN write inline. Without GRO (Darwin utun) use `write_stage` so
                 // the batch ships in one `sendmsg_x`; elsewhere that is plain `write`.
