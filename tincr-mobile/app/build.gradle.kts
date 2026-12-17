@@ -4,12 +4,12 @@ plugins {
 }
 
 android {
-    namespace = "io.thalheim.tincr.mobile"
+    namespace = "org.tincr.mobile"
     compileSdk = 35
     buildToolsVersion = "35.0.0" // must exist in the nix SDK (read-only)
 
     defaultConfig {
-        applicationId = "io.thalheim.tincr.mobile"
+        applicationId = "org.tincr.mobile"
         minSdk = 29
         targetSdk = 35
         versionCode = 1

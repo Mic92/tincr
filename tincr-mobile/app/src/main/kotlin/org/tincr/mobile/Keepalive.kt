@@ -1,4 +1,4 @@
-package io.thalheim.tincr.mobile
+package org.tincr.mobile
 
 import android.app.AlarmManager
 import android.app.PendingIntent
@@ -20,7 +20,7 @@ import java.io.File
 // their SSID needs the location permission.
 class Keepalive(private val context: Context, private val dir: File) {
     companion object {
-        const val ACTION = "io.thalheim.tincr.mobile.KEEPALIVE"
+        const val ACTION = "org.tincr.mobile.KEEPALIVE"
         private const val START_MIN = 25L
         private const val FLOOR_MIN = 9L
         private const val CEILING_MIN = 50L

@@ -1,4 +1,4 @@
-package io.thalheim.tincr.mobile
+package org.tincr.mobile
 
 import android.app.Notification
 import android.app.NotificationChannel
@@ -26,7 +26,7 @@ import kotlin.concurrent.thread
 // Start and stop run in order on one worker thread.
 class OnDemandService : VpnService() {
     companion object {
-        private const val ACTION_STOP = "io.thalheim.tincr.mobile.STOP"
+        private const val ACTION_STOP = "org.tincr.mobile.STOP"
         private const val TAG = "tincr-mobile"
         private const val CHANNEL = "vpn"
         private val worker = Executors.newSingleThreadExecutor()

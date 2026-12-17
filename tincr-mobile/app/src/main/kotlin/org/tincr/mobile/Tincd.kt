@@ -1,4 +1,4 @@
-package io.thalheim.tincr.mobile
+package org.tincr.mobile
 
 import android.content.Context
 import android.os.Process.sendSignal

@@ -39,7 +39,7 @@ runCommand "tincr-mobile-check"
     adb install ${app}/tincr-mobile.apk
     adb install ${app}/tincr-mobile-test.apk
     adb shell am instrument -w \
-      io.thalheim.tincr.mobile.test/androidx.test.runner.AndroidJUnitRunner \
+      org.tincr.mobile.test/androidx.test.runner.AndroidJUnitRunner \
       | tee instrument.log
     grep -q "OK (7 tests)" instrument.log
 

@@ -1,4 +1,4 @@
-package io.thalheim.tincr.mobile
+package org.tincr.mobile
 
 import android.Manifest
 import android.app.Activity

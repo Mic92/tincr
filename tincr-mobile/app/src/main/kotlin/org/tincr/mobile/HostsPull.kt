@@ -1,4 +1,4 @@
-package io.thalheim.tincr.mobile
+package org.tincr.mobile
 
 import java.io.DataInputStream
 import java.io.EOFException
