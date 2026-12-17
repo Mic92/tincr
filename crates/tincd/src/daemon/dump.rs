@@ -5,6 +5,7 @@ use super::Daemon;
 
 use crate::listen::fmt_addr;
 use crate::node_id::NodeId6;
+use crate::pmtu::PmtuState;
 
 use tinc_proto::Request;
 
@@ -76,7 +77,9 @@ impl Daemon {
                 nexthop,                                            // %s
                 via,                                                // %s
                 distance,                                           // %d
-                tunnel.and_then(|t| t.path.pmtu()).map_or(0, |p| p.mtu), // %d mtu
+                tunnel
+                    .and_then(|t| t.path.pmtu())
+                    .map_or(0, PmtuState::effective_mtu), // %d mtu
                 tunnel.and_then(|t| t.path.pmtu()).map_or(0, |p| p.minmtu), // %d minmtu
                 tunnel.and_then(|t| t.path.pmtu()).map_or(0, |p| p.maxmtu), // %d maxmtu
                 self.state_changed.get(&nid).copied().unwrap_or(0), // %ld last_state_change
