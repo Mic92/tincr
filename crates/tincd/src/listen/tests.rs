@@ -187,7 +187,7 @@ fn open_cloexec() {
     let l = &listeners[0];
 
     // F_GETFD bit 0 = FD_CLOEXEC.
-    for fd in [l.tcp.as_fd(), l.udp.as_fd()] {
+    for fd in [l.tcp_fd().unwrap(), l.udp.as_fd()] {
         let flags = FdFlag::from_bits_truncate(fcntl(fd, FcntlArg::F_GETFD).unwrap());
         assert!(flags.contains(FdFlag::FD_CLOEXEC), "fd missing CLOEXEC");
     }
@@ -204,7 +204,7 @@ fn open_v6only_set() {
         return;
     };
     // socket2 has `only_v6()` getter. Check it.
-    assert!(l.tcp.only_v6().unwrap());
+    assert!(l.tcp.as_ref().unwrap().only_v6().unwrap());
 }
 
 /// UDP socket is non-blocking. TCP listener doesn't need to be
@@ -410,7 +410,7 @@ fn open_fwmark_set() {
     let listeners = open_listeners(0, AddrFamily::Ipv4, &o);
     assert_eq!(listeners.len(), 1);
     // Read back from both sockets — TCP and UDP.
-    let tcp_mark = getsockopt(&listeners[0].tcp.as_fd(), sockopt::Mark).unwrap();
+    let tcp_mark = getsockopt(&listeners[0].tcp_fd().unwrap(), sockopt::Mark).unwrap();
     let udp_mark = getsockopt(&listeners[0].udp.as_fd(), sockopt::Mark).unwrap();
     assert_eq!(tcp_mark, 0x1234);
     assert_eq!(udp_mark, 0x1234);
@@ -557,7 +557,7 @@ fn adopt_listeners_from_high_fd() {
     assert_eq!(udp_addr.port(), want_addr.port());
 
     // CLOEXEC was set. Probe via F_GETFD.
-    let flags = fcntl(listeners[0].tcp.as_fd(), FcntlArg::F_GETFD).unwrap();
+    let flags = fcntl(listeners[0].tcp_fd().unwrap(), FcntlArg::F_GETFD).unwrap();
     assert!(
         FdFlag::from_bits_truncate(flags).contains(FdFlag::FD_CLOEXEC),
         "adopted TCP fd should be CLOEXEC"

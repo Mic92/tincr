@@ -40,14 +40,17 @@ pub const MAX_PENDING_META: usize = 64;
 impl Daemon {
     /// accept → tarpit-check → `configure_tcp` → allocate → register.
     pub(in crate::daemon) fn on_tcp_accept(&mut self, i: u8) {
-        let Some(slot) = self.listeners.get(usize::from(i)) else {
+        let Some(tcp) = self
+            .listeners
+            .get(usize::from(i))
+            .and_then(|slot| slot.listener.tcp.as_ref())
+        else {
             return;
         };
-        let listener = &slot.listener;
 
         // socket2 accept4(SOCK_CLOEXEC) avoids fd leaks into script
         // children for free.
-        let (sock, peer_sockaddr) = match listener.tcp.accept() {
+        let (sock, peer_sockaddr) = match tcp.accept() {
             Ok(pair) => {
                 set_nosigpipe(&pair.0);
                 pair

@@ -12,6 +12,10 @@ The UPnP/PCP port-mapper uses outbound UDP only.
 Its replies are accepted by the `ct state established` rule every
 stateful firewall already has, so they need no extra inbound rule.
 
+A peer whose UDP probes go unanswered for `UDPDiscoveryTimeout` is
+also probed from one extra ephemeral UDP port. That is outbound
+too; only egress filters pinned to source port 655 need to allow it.
+
 ## nftables
 
 ```sh
