@@ -15,7 +15,9 @@
 
 use nix::fcntl::{FcntlArg, FdFlag, fcntl};
 use std::fmt::Write as _;
-use std::net::SocketAddr;
+use std::hash::{BuildHasher, Hasher, RandomState};
+use std::iter;
+use std::net::{SocketAddr, TcpListener, UdpSocket};
 use std::os::fd::{OwnedFd, RawFd};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -269,24 +271,17 @@ impl Node {
         Ok(self)
     }
 
-    /// Learn a port without staying up: for tests where the listener
-    /// must be down while a dialer already knows its address, or where
-    /// two nodes `ConnectTo` each other. Same small reuse window as
-    /// any released port, but restart pins it. Overwrites the config
-    /// with a throwaway one; call `write_config*` afterwards.
+    /// Pick a port without listening on it. Below the ephemeral range,
+    /// so no parallel test is handed it before the daemon binds.
     pub fn reserve_port(&mut self) -> u16 {
-        fs::create_dir_all(self.confbase.join("hosts")).unwrap();
-        fs::write(
-            self.confbase.join("tinc.conf"),
-            format!(
-                "Name = {}\nDeviceType = dummy\nAddressFamily = ipv4\n",
-                self.name
-            ),
-        )
-        .unwrap();
-        fs::write(self.confbase.join("hosts").join(&self.name), "Port = 0\n").unwrap();
-        write_ed25519_privkey(&self.confbase, &self.seed);
-        self.start().stop();
+        let random = || RandomState::new().build_hasher().finish();
+        self.port = iter::repeat_with(random)
+            .map(|r| 10_000 + u16::try_from(r % 22_768).unwrap())
+            .find(|&port| {
+                TcpListener::bind(("0.0.0.0", port)).is_ok()
+                    && UdpSocket::bind(("0.0.0.0", port)).is_ok()
+            })
+            .unwrap();
         self.port
     }
 

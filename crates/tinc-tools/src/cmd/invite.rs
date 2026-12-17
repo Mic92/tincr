@@ -47,9 +47,10 @@
 //!   node must not be printed.
 
 use std::fs;
-use std::io::Write;
+use std::io::{ErrorKind, Write};
 use std::path::Path;
 use std::process::Command;
+use std::thread;
 use std::time::{Duration, SystemTime};
 
 use rand_core::Rng;
@@ -293,7 +294,17 @@ fn run_created_hook(paths: &Paths, inv_path: &Path, env: &[(&str, &str)]) -> Res
     let mut cmd = Command::new(&script);
     cmd.env("INVITATION_FILE", inv_path)
         .envs(env.iter().copied());
-    let status = cmd.status().map_err(io_err(&script))?;
+    // ETXTBSY: a forked child of the hook's writer can still hold its write fd.
+    let mut busy_retries = 100;
+    let status = loop {
+        match cmd.status() {
+            Err(e) if e.kind() == ErrorKind::ExecutableFileBusy && busy_retries > 0 => {
+                busy_retries -= 1;
+                thread::sleep(Duration::from_millis(10));
+            }
+            result => break result.map_err(io_err(&script))?,
+        }
+    };
     if status.success() {
         Ok(())
     } else {
@@ -886,6 +897,24 @@ mod tests {
             )),
             "{body}"
         );
+    }
+
+    #[test]
+    fn invitation_created_hook_survives_text_file_busy() {
+        let cd = ConfDir::bare();
+        let paths = cd.paths().clone();
+        init_with_address(&paths, "alice", "myhost");
+        let script = cd.confbase().join("invitation-created");
+        fs::write(&script, "#!/bin/sh\nexit 0\n").unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let writer = fs::OpenOptions::new().append(true).open(&script).unwrap();
+        let closer = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(100));
+            drop(writer);
+        });
+        invite(&paths, None, "bob", false, &[], SystemTime::now()).unwrap();
+        closer.join().unwrap();
     }
 
     /// A failing hook aborts the invite and leaves no invitation behind,
