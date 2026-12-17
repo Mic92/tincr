@@ -110,6 +110,7 @@ impl Daemon {
         // returned at the unauthorized-subnet gate above, so this
         // path always forwards.
         let mut nw = self.forward_request(from_conn, body);
+        nw |= self.doorbell_subnet_added(&owner_name, subnet);
 
         // The host roamed to the claimant: hand our lease over at once.
         if let Subnet::Mac { addr, .. } = subnet
@@ -219,6 +220,6 @@ impl Daemon {
             self.mac_table.remove(&addr);
         }
 
-        Ok(nw)
+        Ok(nw | self.doorbell_subnet_removed(&owner_name, &subnet))
     }
 }

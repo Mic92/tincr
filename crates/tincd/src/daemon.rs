@@ -35,6 +35,7 @@ use crate::{icmp, mac_lease, route_mac};
 mod autoconnect;
 mod connect;
 mod dns_forward;
+mod dormant;
 mod dp;
 mod dump;
 mod gossip;
@@ -153,6 +154,10 @@ pub enum TimerWhat {
     OnDemandIdle,
     /// `OnDemand`: earliest held-packet deadline.
     OnDemandHold,
+    /// `OnDemand`: deadline of the doorbell keepalive's `PONG`.
+    OnDemandPong,
+    /// Doorbell relay: earliest deadline of a packet held for a sleeper.
+    DoorbellHold,
 }
 
 /// TERM/QUIT/INT all map to Exit.
@@ -567,6 +572,9 @@ pub struct Daemon {
 
     /// `OnDemand = yes` sleep/wake state; `None` otherwise.
     pub(crate) ondemand: Option<ondemand::OnDemand>,
+
+    /// Doorbells we hold for sleeping `OnDemand` nodes.
+    pub(crate) doorbells: dormant::Doorbells,
 }
 
 impl Daemon {
@@ -771,6 +779,8 @@ impl Daemon {
                     }
                     TimerWhat::OnDemandIdle => self.on_ondemand_idle(),
                     TimerWhat::OnDemandHold => self.ondemand_flush(),
+                    TimerWhat::OnDemandPong => self.on_ondemand_pong(),
+                    TimerWhat::DoorbellHold => self.doorbell_flush(),
                 }
             }
 
@@ -879,6 +889,9 @@ impl Daemon {
                 .is_some_and(ondemand::OnDemand::has_held)
             {
                 self.ondemand_flush();
+            }
+            if self.doorbells.has_held() {
+                self.doorbell_flush();
             }
         }
 

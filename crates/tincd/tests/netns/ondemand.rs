@@ -28,19 +28,25 @@ fn lo_packets() -> u64 {
         .expect("lo tx_packets")
 }
 
-/// Peer rows in `dump connections` (control conns excluded).
+/// Peer rows in `dump connections` (control conns excluded); a dormant
+/// doorbell (status bit 20) does not count: it carries nothing.
 fn peer_conns(node: &Node) -> usize {
     node.ctl()
         .dump(6)
         .iter()
-        .filter(|row| {
-            row.strip_prefix("18 6 ")
-                .is_some_and(|b| !b.starts_with("<control>"))
+        .filter_map(|row| row.strip_prefix("18 6 "))
+        .filter(|b| !b.starts_with("<control>"))
+        .filter(|b| {
+            b.split_whitespace()
+                .last()
+                .and_then(|s| u32::from_str_radix(s, 16).ok())
+                .is_some_and(|status| status & (1 << 20) == 0)
         })
         .count()
 }
 
-/// `lo` stays silent for `secs` and alice holds no peer connection.
+/// `lo` stays silent for `secs` and alice holds no peer connection but
+/// a doorbell.
 fn assert_quiet(alice: &Node, secs: u64) {
     assert_eq!(peer_conns(alice), 0, "{}", alice.log());
     let before = lo_packets();
@@ -515,12 +521,20 @@ impl NearFar {
     }
 }
 
-/// Names of alice's peer connections.
+/// Names of alice's peer connections, without a dormant doorbell (status
+/// bit 20), as in [`peer_conns`].
 fn conn_names(node: &Node) -> Vec<String> {
     node.ctl()
         .dump(6)
         .iter()
-        .filter_map(|row| row.strip_prefix("18 6 ")?.split_whitespace().next())
+        .filter_map(|row| row.strip_prefix("18 6 "))
+        .filter(|b| {
+            b.split_whitespace()
+                .last()
+                .and_then(|s| u32::from_str_radix(s, 16).ok())
+                .is_some_and(|status| status & (1 << 20) == 0)
+        })
+        .filter_map(|b| b.split_whitespace().next())
         .filter(|name| *name != "<control>")
         .map(str::to_owned)
         .collect()
@@ -537,8 +551,9 @@ fn max_rtt(count: &str) -> f64 {
         .unwrap_or_else(|| panic!("no rtt line in:\n{stdout}"))
 }
 
-/// With a near and a far `ConnectTo`, the wake races both and keeps
-/// only the near one; the far hub is not used for meta or data.
+/// With a near and a far `ConnectTo`, the start-up doorbell race keeps
+/// the near one and the wake reuses it; the far hub is used for neither
+/// meta nor data.
 #[test]
 fn ondemand_wake_prefers_near_peer() {
     let Some(netns) = enter_netns("ondemand::ondemand_wake_prefers_near_peer") else {
@@ -559,8 +574,10 @@ fn ondemand_wake_prefers_near_peer() {
         "max rtt {rtt} ms: detour via hub?\n{}",
         mesh.logs()
     );
+    // Raced at start for the doorbell, which the wake then reuses.
+    let alice_log = mesh.pair.alice.log();
     assert!(
-        mesh.pair.alice.log().contains("Using bob for meta traffic"),
+        alice_log.contains("Asking bob to hold our doorbell") && !alice_log.contains("Asking hub"),
         "{}",
         mesh.logs()
     );

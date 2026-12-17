@@ -337,6 +337,11 @@ impl Daemon {
     ) -> bool {
         match result {
             RouteResult::Forward { to } if to == self.myself => {
+                // A subnet we stand in for while holding its owner's
+                // doorbell: hold and ring, not our device.
+                if let Some(nw) = self.doorbell_intercept(data, from) {
+                    return nw;
+                }
                 if from.is_some() && self.ondemand.is_some() {
                     self.ondemand_inbound(data);
                 }

@@ -28,6 +28,7 @@ use crate::dispatch::REQ_DUMP_EDGES;
 use crate::dispatch::REQ_DUMP_NODES;
 use crate::dispatch::REQ_DUMP_SUBNETS;
 use crate::dispatch::REQ_DUMP_TRAFFIC;
+use crate::dispatch::REQ_KEEPALIVE;
 use crate::dispatch::REQ_LOOKUP_ADDR;
 use crate::dispatch::REQ_PURGE;
 use crate::dispatch::REQ_RELOAD;
@@ -179,6 +180,7 @@ impl Daemon {
                 | DispatchResult::DumpEdges
                 | DispatchResult::Reload
                 | DispatchResult::Retry
+                | DispatchResult::Keepalive
                 | DispatchResult::Purge
                 | DispatchResult::Disconnect(_)
                 | DispatchResult::DumpTraffic
@@ -362,6 +364,10 @@ impl Daemon {
             DispatchResult::Retry => {
                 self.on_retry();
                 self.ctl_ack(id, REQ_RETRY, 0)
+            }
+            DispatchResult::Keepalive => {
+                let result = self.ondemand_keepalive();
+                self.ctl_ack(id, REQ_KEEPALIVE, result)
             }
             DispatchResult::Purge => {
                 let nw_purge = self.purge();
@@ -573,14 +579,20 @@ impl Daemon {
                                "SPTPS handshake completed with {} ({})",
                                conn.name, conn.hostname);
                     if conn.allow_request == Some(Request::Ack) {
-                        let now = self.timers.now();
-                        needs_write |= send_ack(
-                            conn,
-                            self.my_udp_port,
-                            self.myself_options,
-                            self.settings.global_weight,
-                            now,
-                        );
+                        if self.ondemand.as_ref().is_some_and(|od| od.asleep) {
+                            // Dialled for a doorbell: the peer's ACK
+                            // decides what ours is preceded by.
+                            conn.ack_deferred = true;
+                        } else {
+                            let now = self.timers.now();
+                            needs_write |= send_ack(
+                                conn,
+                                self.my_udp_port,
+                                self.myself_options,
+                                self.settings.global_weight,
+                                now,
+                            );
+                        }
                     }
                 }
                 Output::Record { bytes, .. } => {
@@ -611,9 +623,21 @@ impl Daemon {
                         Request::UdpInfo => self.on_udp_info(id, body),
                         Request::MtuInfo => self.on_mtu_info(id, body),
                         Request::Ping => {
+                            let now = self.timers.now();
                             let conn = self.conn_mut(id);
+                            // A held doorbell lives on its sleeper's
+                            // keepalive (`DORMANT_TIMEOUT`).
+                            if conn.dormant.parked() {
+                                conn.last_ping_time = now;
+                            }
                             Ok(conn.send(format_args!("{}", Request::Pong)))
                         }
+                        Request::Dormant => self.on_dormant(id, body),
+                        Request::Wake => {
+                            self.ondemand_rung(id);
+                            Ok(false)
+                        }
+                        Request::Awake => Ok(self.on_awake(id)),
                         Request::Pong => {
                             // Real clock, not `self.timers.now()`: that
                             // is cached at `tick()` before `epoll_wait`
