@@ -16,4 +16,9 @@ class Settings(context: Context) {
     var idleSeconds: Int
         get() = prefs.getInt("idle_seconds", 300)
         set(v) = prefs.edit().putInt("idle_seconds", v).apply()
+
+    // HTTPS tarball of all host files; empty: hosts/ is left alone.
+    var hostsUrl: String
+        get() = prefs.getString("hosts_url", "").orEmpty()
+        set(v) = prefs.edit().putString("hosts_url", v.trim()).apply()
 }

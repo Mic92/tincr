@@ -12,6 +12,8 @@ data class NetworkConfig(
     val dnsServers: List<String>,
     val searchDomains: List<String>,
     val mtu: Int,
+    // HTTPS tarball of the network's host files (`hosts-url`).
+    val hostsUrl: String?,
 ) {
     companion object {
         fun load(dir: File): NetworkConfig {
@@ -20,6 +22,7 @@ data class NetworkConfig(
             val dns = mutableListOf<String>()
             val domains = mutableListOf<String>()
             var mtu = 1400
+            var hostsUrl: String? = null
 
             val f = File(dir, "vpn.conf")
             if (f.isFile) {
@@ -34,10 +37,11 @@ data class NetworkConfig(
                         "dns" -> dns.add(value)
                         "domain" -> domains.add(value)
                         "mtu" -> value.toIntOrNull()?.let { mtu = it }
+                        "hosts-url" -> hostsUrl = value
                     }
                 }
             }
-            return NetworkConfig(addresses, routes, dns, domains, mtu)
+            return NetworkConfig(addresses, routes, dns, domains, mtu, hostsUrl)
         }
 
         private fun cidr(s: String): CidrAddr? {

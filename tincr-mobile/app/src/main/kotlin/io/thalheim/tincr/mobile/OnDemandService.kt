@@ -156,6 +156,7 @@ class OnDemandService : VpnService() {
         if (!File(dir, "tinc.conf").isFile) return fail(startId, "No config imported")
         val peers = settings.peers.ifEmpty { TincConf.connectTo(dir) }
         if (peers.isEmpty()) return fail(startId, "No peers to dial")
+        HostsPull.recover(dir)
         TincConf.enforce(dir, peers, settings.idleSeconds)
 
         val config = NetworkConfig.load(dir)
@@ -184,6 +185,17 @@ class OnDemandService : VpnService() {
         if (!served) return fail(startId, "tincd did not take the tun device")
         watchNetwork(dir, config.dnsServers)
         keepalive = Keepalive(this, dir).also { it.schedule() }
+        // In the background: a slow or failed pull must not hold up the tunnel.
+        settings.hostsUrl.takeIf { it.isNotEmpty() }?.let { url ->
+            thread(name = "tincr-hosts") {
+                try {
+                    val count = HostsPull.update(dir, url)
+                    Log.i(TAG, if (count == null) "hosts unchanged" else "hosts updated: $count host files")
+                } catch (e: Exception) {
+                    Log.w(TAG, "hosts update failed: ${e.message}")
+                }
+            }
+        }
     }
 
     private fun establish(config: NetworkConfig): ParcelFileDescriptor? =

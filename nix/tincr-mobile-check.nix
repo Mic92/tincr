@@ -41,7 +41,7 @@ runCommand "tincr-mobile-check"
     adb shell am instrument -w \
       io.thalheim.tincr.mobile.test/androidx.test.runner.AndroidJUnitRunner \
       | tee instrument.log
-    grep -q "OK (1 test" instrument.log
+    grep -q "OK (7 tests)" instrument.log
 
     adb emu kill || true
     touch $out

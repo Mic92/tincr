@@ -21,11 +21,13 @@ object TincConf {
     // Every ConnectTo value, in file order.
     fun connectTo(dir: File): List<String> = values(File(dir, "tinc.conf"), "connectto")
 
+    // `Name` from tinc.conf, null if unset.
+    fun name(dir: File): String? = values(File(dir, "tinc.conf"), "name").firstOrNull()
+
     // `Port` as tincd sees it: tinc.conf, else hosts/<Name>. Null if unset.
     fun port(dir: File): String? {
-        val conf = File(dir, "tinc.conf")
-        values(conf, "port").firstOrNull()?.let { return it }
-        val name = values(conf, "name").firstOrNull() ?: return null
+        values(File(dir, "tinc.conf"), "port").firstOrNull()?.let { return it }
+        val name = name(dir) ?: return null
         return values(File(dir, "hosts/$name"), "port").firstOrNull()
     }
 

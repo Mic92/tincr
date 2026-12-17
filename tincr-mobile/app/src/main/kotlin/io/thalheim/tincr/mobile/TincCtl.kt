@@ -15,6 +15,7 @@ import java.io.InputStreamReader
 class TincCtl(private val dir: File) : Closeable {
     companion object {
         const val REQ_STOP = 0
+        const val REQ_RELOAD = 1
         const val REQ_DUMP_CONNECTIONS = 6
         const val REQ_RETRY = 10
         const val REQ_DNS_FORWARD = 17
