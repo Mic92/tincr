@@ -57,18 +57,65 @@ hooks can pick them up.
 
 - **A / AAAA** for `<node>.<suffix>`. Returns every host-prefix
   `Subnet=` the node advertises (every `/32` v4 or `/128` v6).
-  Multi-homed nodes get multiple records.
+  Multi-homed nodes get multiple records. A node the daemon has not
+  learned about from the mesh yet (an `OnDemand` daemon asleep since
+  start knows no peers) is answered from the host-prefix `Subnet =`
+  lines of its `hosts/` file.
 - **PTR** for `*.in-addr.arpa` / `*.ip6.arpa`. The exact IP is
   looked up in the subnet tree and the owning node's name is
   returned. This makes `who`, `last`, and `journalctl` show node
   names instead of raw IPs.
-- **NXDOMAIN** for everything else. There is no upstream
-  forwarding. If the OS resolver routes a non-mesh query here by
+- **NXDOMAIN** for everything else, unless `DNSForward` is set (see
+  below). If the OS resolver routes a non-mesh query here by
   mistake, it gets NXDOMAIN and falls through.
 
 Network-level `Subnet =` routes (e.g. `10.0.0.0/24`, not host-
 prefix) are routes, not identities, and are not synthesised into
 A records. The node doesn't "have" address `10.0.0.0`.
+
+## Forwarding other names
+
+Where the OS has no split DNS, every lookup goes to the stub. Android
+is the case in point: the DNS server a VPN app sets receives all the
+phone's queries. `DNSForward` (off by default, repeatable) relays
+what the stub does not own to ordinary resolvers:
+
+```
+DNSForward = 192.0.2.53
+DNSForward = [2001:db8::53]:5353
+```
+
+The stub keeps answering `<suffix>` and everything below it, and PTRs
+for addresses a node owns as a host route. Any other query is sent
+over UDP from tincd's own sockets to every listed server at once; the
+first answer is written back to the TUN as if from `DNSAddress`.
+tincd's sockets do not go through the VPN (on Android its app is
+excluded from it; on Linux do not route the servers into the tinc
+interface). Unanswered queries are dropped after 5 s; at most 256 are
+in flight.
+
+The list can be replaced at runtime over the control socket: request
+`18 17 <server>...` (no servers turns forwarding off), acked
+`18 17 0`, `-1` for an unparseable server or one that is `DNSAddress`
+itself, `-2` when the stub is off. A VPN front end (such as an Android
+app) sends the resolvers of the network underneath on start and on
+every network change, and makes `DNSAddress` the VPN's DNS server and
+`DNSSuffix` its search domain.
+
+Forwarding is UDP only. A truncated answer (TC bit) passes through,
+and the client's retry over TCP to `DNSAddress` is not served: it gets
+ICMP unreachable unless some node owns that address.
+
+With `OnDemand = yes`, DNS never wakes a sleeping daemon or keeps it
+awake: no packet to `DNSAddress`, answered, forwarded or otherwise,
+counts as traffic. The connection that follows a lookup does.
+
+Android's Private DNS (DNS over TLS): "Automatic", the default, and
+"Off" work; the stub speaks no TLS, and the system uses plain DNS.
+With a named provider ("Private DNS provider hostname") Android sends
+the VPN's lookups over TLS to that provider, not to the stub; on an
+emulator whose VPN routes only the mesh this left the VPN network
+marked "PrivateDnsBroken" and no name resolved, mesh or not.
 
 ## OS integration
 
@@ -116,8 +163,8 @@ fields with a routing-only domain (`~mesh`).
 
 ## Non-goals
 
-- **Not a recursive resolver.** No upstream forwarding, no caching
-  beyond what subnet-tree lookups already do.
+- **Not a recursive resolver.** Forwarding is a plain UDP relay; no
+  caching beyond what subnet-tree lookups already do.
 - **Not authoritative for other zones.** Only `<suffix>` and the
   reverse zones for nodes' own subnets.
 - **Not DNSSEC-signed.** Answers are synthesised on the fly from

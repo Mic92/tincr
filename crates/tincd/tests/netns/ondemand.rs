@@ -4,6 +4,7 @@
 
 use std::env;
 use std::fs;
+use std::net::{SocketAddr, TcpStream, UdpSocket};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -64,14 +65,125 @@ fn first_ping_ok(alice: &Node, bob: &Node) {
 }
 
 fn ondemand_pair(netns: NetNs, tmp: &TmpGuard) -> TunPair {
+    ondemand_pair_with(netns, tmp, "", "")
+}
+
+/// `alice_conf` goes into alice's tinc.conf, `bob_host` into hosts/bob.
+fn ondemand_pair_with(netns: NetNs, tmp: &TmpGuard, alice_conf: &str, bob_host: &str) -> TunPair {
     let mut pair = TunPair::new(netns, tmp, "AutoConnect = no\n");
-    pair.alice = pair.alice.with_conf("OnDemand = yes\nIdleTimeout = 3\n");
+    pair.alice = pair
+        .alice
+        .with_conf("OnDemand = yes\nIdleTimeout = 3\n")
+        .with_conf(alice_conf);
+    pair.bob = pair.bob.with_host_conf(bob_host);
     pair.bob.write_config(&pair.alice, false);
     pair.bob.start();
     pair.alice.write_config(&pair.bob, true);
     pair.alice.start();
     pair.netns.place_devices();
     pair
+}
+
+/// Alice's `DNSAddress`; inside her tun's /24, so queries go to tincd.
+const DNS_ADDR: &str = "10.42.0.53";
+
+/// Upstream on `lo` answering every query with one A record, 192.0.2.7.
+fn fake_resolver() -> u16 {
+    let sock = UdpSocket::bind("127.0.0.1:0").expect("bind resolver");
+    let port = sock.local_addr().expect("resolver addr").port();
+    thread::spawn(move || {
+        let mut buf = [0u8; 512];
+        while let Ok((n, from)) = sock.recv_from(&mut buf) {
+            let mut a = buf[..n].to_vec();
+            a[2..4].copy_from_slice(&0x8180u16.to_be_bytes()); // QR RD RA
+            a[6..8].copy_from_slice(&1u16.to_be_bytes()); // ANCOUNT
+            a.extend_from_slice(&[0xC0, 0x0C, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 192, 0, 2, 7]);
+            let _ = sock.send_to(&a, from);
+        }
+    });
+    port
+}
+
+/// Alice with the DNS stub for `*.mesh`, forwarding the rest to
+/// [`fake_resolver`]. Her hosts/bob names his address, as real ones do.
+fn dns_pair(netns: NetNs, tmp: &TmpGuard) -> TunPair {
+    let port = fake_resolver();
+    ondemand_pair_with(
+        netns,
+        tmp,
+        &format!("DNSAddress = {DNS_ADDR}\nDNSSuffix = mesh\nDNSForward = 127.0.0.1:{port}\n"),
+        "Subnet = 10.42.0.2/32\n",
+    )
+}
+
+/// One A query to the stub; asserts a single answer `want`.
+fn dns_ask(name: &str, want: [u8; 4], alice: &Node) {
+    let mut q = vec![0x42, 0x42, 0x01, 0x00, 0, 1, 0, 0, 0, 0, 0, 0];
+    for label in name.split('.') {
+        q.push(u8::try_from(label.len()).unwrap());
+        q.extend_from_slice(label.as_bytes());
+    }
+    q.extend_from_slice(&[0, 0, 1, 0, 1]);
+    let sock = UdpSocket::bind("0.0.0.0:0").expect("bind client");
+    sock.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+    sock.send_to(&q, (DNS_ADDR, 53)).expect("send query");
+    let mut buf = [0u8; 512];
+    let n = sock
+        .recv(&mut buf)
+        .unwrap_or_else(|e| panic!("no answer for {name}: {e}\n{}", alice.log()));
+    let a = &buf[..n];
+    assert_eq!(a[..2], [0x42, 0x42], "id");
+    assert_eq!(a[3] & 0x0F, 0, "rcode for {name}");
+    assert_eq!(a[6..8], [0, 1], "ancount for {name}");
+    assert_eq!(a[n - 4..], want, "address for {name}");
+}
+
+/// Asleep, alice answers her own name and bob's (from hosts/bob: she has
+/// not met him) and forwards a foreign one without waking. A TCP retry
+/// to `DNSAddress` (unsupported) fails and does not wake her either.
+#[test]
+fn ondemand_dns_does_not_wake() {
+    let Some(netns) = enter_netns("ondemand::ondemand_dns_does_not_wake") else {
+        return;
+    };
+    let tmp = tmp!("ondemand-dns");
+    let pair = dns_pair(netns, &tmp);
+    thread::sleep(Duration::from_secs(1));
+
+    dns_ask("alice.mesh", [10, 42, 0, 1], &pair.alice);
+    dns_ask("bob.mesh", [10, 42, 0, 2], &pair.alice);
+    dns_ask("example.com", [192, 0, 2, 7], &pair.alice);
+    let addr: SocketAddr = format!("{DNS_ADDR}:53").parse().unwrap();
+    assert!(TcpStream::connect_timeout(&addr, Duration::from_secs(2)).is_err());
+    assert_quiet(&pair.alice, 2);
+
+    let (alice_log, _) = pair.finish();
+    assert!(!alice_log.contains("Waking up"), "{alice_log}");
+}
+
+/// Lookups, local and forwarded, do not keep alice awake.
+#[test]
+fn ondemand_dns_does_not_keep_awake() {
+    let Some(netns) = enter_netns("ondemand::ondemand_dns_does_not_keep_awake") else {
+        return;
+    };
+    let tmp = tmp!("ondemand-dns-idle");
+    let pair = dns_pair(netns, &tmp);
+    first_ping_ok(&pair.alice, &pair.bob);
+    // IdleTimeout = 3, checked every second; lookups every 0.3 s meanwhile.
+    let slept = try_poll(Duration::from_secs(8), || {
+        dns_ask("alice.mesh", [10, 42, 0, 1], &pair.alice);
+        dns_ask("example.com", [192, 0, 2, 7], &pair.alice);
+        thread::sleep(Duration::from_millis(300));
+        (peer_conns(&pair.alice) == 0).then_some(())
+    });
+    assert!(
+        slept.is_some(),
+        "DNS kept alice awake\n{}",
+        pair.alice.log()
+    );
+    let (alice_log, _) = pair.finish();
+    assert!(alice_log.contains("going to sleep"), "{alice_log}");
 }
 
 #[test]
