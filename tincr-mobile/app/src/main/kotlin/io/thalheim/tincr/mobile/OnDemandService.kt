@@ -8,6 +8,7 @@ import android.content.Context
 import android.content.Intent
 import android.graphics.drawable.Icon
 import android.net.ConnectivityManager
+import android.net.LinkProperties
 import android.net.Network
 import android.net.NetworkCapabilities
 import android.net.NetworkRequest
@@ -17,6 +18,7 @@ import android.os.PowerManager
 import android.util.Log
 import java.io.File
 import java.io.IOException
+import java.net.InetAddress
 import java.util.concurrent.Executors
 import kotlin.concurrent.thread
 
@@ -28,6 +30,8 @@ class OnDemandService : VpnService() {
         private const val TAG = "tincr-mobile"
         private const val CHANNEL = "vpn"
         private val worker = Executors.newSingleThreadExecutor()
+        // DNSForward updates for tincd, applied in order.
+        private val dnsPusher = Executors.newSingleThreadExecutor()
 
         @Volatile
         var running = false
@@ -178,7 +182,7 @@ class OnDemandService : VpnService() {
         // A user stop closed the server; its queued job cleans up.
         if (stopping) return
         if (!served) return fail(startId, "tincd did not take the tun device")
-        watchNetwork(dir)
+        watchNetwork(dir, config.dnsServers)
         keepalive = Keepalive(this, dir).also { it.schedule() }
     }
 
@@ -196,12 +200,56 @@ class OnDemandService : VpnService() {
             }
             .establish()
 
-    // On network change let tincd redial past its backoff (asleep, it moves its
-    // doorbell to the closest relay).
-    private fun watchNetwork(dir: File) {
+    // Follows the network below the VPN, which carries tincd's own traffic:
+    // when it changes, tincd redials past its backoff (asleep, it moves its
+    // doorbell to the closest relay) and forwards DNS to that network's
+    // resolvers. Every non-VPN INTERNET network is tracked and the one Android
+    // would make the default is picked (validated first, then Ethernet over
+    // Wi-Fi over cellular): as the always-on VPN, this app's default-network
+    // callback reports the VPN itself.
+    private fun watchNetwork(dir: File, vpnDns: List<String>) {
+        // Never forward to the VPN's own DNS (that is tincd itself).
+        val own = vpnDns.mapNotNull { runCatching { InetAddress.getByName(it) }.getOrNull() }.toSet()
         val cb = object : ConnectivityManager.NetworkCallback() {
-            override fun onAvailable(network: Network) {
-                thread(name = "tincr-retry") { TincCtl(dir).use { it.request(TincCtl.REQ_RETRY) } }
+            private val caps = HashMap<Network, NetworkCapabilities>()
+            private val props = HashMap<Network, LinkProperties>()
+            private var chosen: Network? = null
+            private var pushed: List<String>? = null
+
+            override fun onCapabilitiesChanged(network: Network, nc: NetworkCapabilities) {
+                caps[network] = nc
+                update()
+            }
+
+            override fun onLinkPropertiesChanged(network: Network, lp: LinkProperties) {
+                props[network] = lp
+                update()
+            }
+
+            override fun onLost(network: Network) {
+                caps.remove(network)
+                props.remove(network)
+                update()
+            }
+
+            // Callbacks run on one thread; capability updates are frequent
+            // (signal strength), so only a change is passed on.
+            private fun update() {
+                val best = caps.filterKeys { it in props }.maxByOrNull { (_, nc) -> rank(nc) }?.key
+                if (best != chosen) {
+                    chosen = best
+                    if (best != null) {
+                        thread(name = "tincr-retry") { TincCtl(dir).use { it.request(TincCtl.REQ_RETRY) } }
+                    }
+                }
+                // Link-local servers are skipped: tincd takes no scope id.
+                val servers = best?.let { props[it] }?.dnsServers.orEmpty()
+                    .filterNot { it.isLinkLocalAddress || it in own }
+                    .mapNotNull { it.hostAddress }
+                if (servers != pushed) {
+                    pushed = servers
+                    pushDns(dir, best?.let { "network $it" } ?: "no network", servers)
+                }
             }
         }
         getSystemService(ConnectivityManager::class.java).registerNetworkCallback(
@@ -212,6 +260,29 @@ class OnDemandService : VpnService() {
             cb,
         )
         netCallback = cb
+    }
+
+    // Android's default-network order, for networks below the VPN.
+    private fun rank(nc: NetworkCapabilities): Int {
+        val transport = when {
+            nc.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) -> 3
+            nc.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) -> 2
+            nc.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) -> 0
+            else -> 1
+        }
+        val validated = nc.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
+        return (if (validated) 10 else 0) + transport
+    }
+
+    // The VPN gets every lookup of the phone (no split DNS); tincd answers its
+    // DNSSuffix and forwards the rest to the resolvers of the network below.
+    // A no-op without DNSAddress.
+    private fun pushDns(dir: File, why: String, servers: List<String>) {
+        dnsPusher.execute {
+            Log.i(TAG, "DNS resolvers for tincd ($why): ${servers.ifEmpty { listOf("none") }.joinToString(" ")}")
+            val ok = TincCtl(dir).use { it.request(TincCtl.REQ_DNS_FORWARD, *servers.toTypedArray()) }
+            if (!ok) Log.w(TAG, "tincd did not take the DNS resolvers (no DNSAddress, or not reachable)")
+        }
     }
 
     // The one way off: UI, notification action, revoke and tincd death.

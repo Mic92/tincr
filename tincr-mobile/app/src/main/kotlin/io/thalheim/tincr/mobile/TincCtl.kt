@@ -9,7 +9,7 @@ import java.io.IOException
 import java.io.InputStreamReader
 
 // Control-socket client: greeting `0 ^COOKIE 0` (two reply lines), then
-// `18 <req>` acked with `18 <req> <result>`. One session serves many
+// `18 <req> [args]` acked with `18 <req> <result>`. One session serves many
 // requests, so a status poll costs tincd one read and one write instead
 // of an accept, a greeting and a close.
 class TincCtl(private val dir: File) : Closeable {
@@ -17,6 +17,7 @@ class TincCtl(private val dir: File) : Closeable {
         const val REQ_STOP = 0
         const val REQ_DUMP_CONNECTIONS = 6
         const val REQ_RETRY = 10
+        const val REQ_DNS_FORWARD = 17
         // Acked 0 if tincd's doorbell stayed up since the previous call.
         const val REQ_KEEPALIVE = 18
         private const val STATUS_ACTIVE = 1 shl 1
@@ -31,7 +32,8 @@ class TincCtl(private val dir: File) : Closeable {
         File(dir, "tincd.pid").takeIf { it.isFile }
             ?.readText()?.split(Regex("\\s+"))?.getOrNull(1)
 
-    fun request(req: Int): Boolean = converse(req)?.lastOrNull()?.startsWith("18 $req 0") ?: false
+    fun request(req: Int, vararg args: String): Boolean =
+        converse(req, args)?.lastOrNull()?.startsWith("18 $req 0") ?: false
 
     // Peer name -> active, null when the daemon does not answer. Rows are
     // `18 6 NAME HOST port PORT OPTIONS FD STATUS`; control conns and the
@@ -80,12 +82,12 @@ class TincCtl(private val dir: File) : Closeable {
     // Lines up to and including the `18 <req> ...` terminator. A broken
     // session (daemon restarted) is dropped; the next call reconnects.
     @Synchronized
-    private fun converse(req: Int): List<String>? = try {
+    private fun converse(req: Int, args: Array<out String> = emptyArray()): List<String>? = try {
         val r = open()
         if (r == null) {
             null
         } else {
-            sock!!.outputStream.write("18 $req\n".toByteArray())
+            sock!!.outputStream.write((listOf("18", "$req") + args).joinToString(" ", postfix = "\n").toByteArray())
             val out = mutableListOf<String>()
             while (true) {
                 val line = r.readLine() ?: throw IOException("eof")
