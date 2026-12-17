@@ -195,7 +195,7 @@ impl Node {
         fs::write(self.confbase.join("hosts").join(&peer.name), host).unwrap();
     }
 
-    fn command(&self) -> process::Command {
+    pub fn command(&self) -> process::Command {
         let mut cmd = if let Some(bin) = &self.c_tincd {
             // No `--socket`: C derives it from the pidfile as
             // `s/.pid$/.socket/`, which is what `self.socket` is.

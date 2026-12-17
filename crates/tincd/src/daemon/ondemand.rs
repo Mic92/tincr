@@ -7,18 +7,30 @@
 //! with an outgoing slot to us redials the moment we close it, which would
 //! otherwise wake us again right after every sleep.
 //!
+//! One connection may survive the sleep as a doorbell
+//! (`docs/design/ondemand.md`, relay side in `dormant.rs`): the meta
+//! connection to a peer that announced `ConnOptions::DOORBELL` gets `DORMANT`
+//! instead of a close; without one, the capable `ConnectTo` peers race for it
+//! and the first to answer the handshake gets `DORMANT` in place of becoming
+//! active. The relay's `WAKE` wakes us; `AWAKE` turns the doorbell back into
+//! our meta connection without a handshake. `REQ_RETRY` (network change)
+//! races for a new doorbell without waking, and `REQ_KEEPALIVE` pings it.
+//!
 //! Wake, sleep and refusal lines log under [`LOG_TARGET`] so an embedder
 //! running at `warn` can still enable just these.
 
 #![forbid(unsafe_code)]
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::mem;
 use std::time::{Duration, Instant};
 
+use super::dormant::DORMANT_HELD;
 use super::intervals::{HOUSEKEEP_SWEEP, PERIODIC_TICK, PING_SWEEP};
 use super::{ConnId, Daemon, TimerWhat};
 use crate::clock;
+use crate::conn::Dormant;
+use crate::dispatch::ConnOptions;
 use crate::event::{TimerHandle, Timers};
 use crate::graph::NodeId;
 use crate::outgoing::{OutOrigin, OutState, Outgoing, OutgoingId};
@@ -29,7 +41,7 @@ use crate::tunnel::TunnelState;
 use slotmap::SlotMap;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::ops::Range;
-use tinc_proto::Subnet;
+use tinc_proto::{Request, Subnet};
 
 /// Log target of the sleep/wake lines.
 pub(crate) const LOG_TARGET: &str = "tincd::ondemand";
@@ -48,6 +60,7 @@ struct Held {
 }
 
 /// Sleep/wake state. `Some` on the daemon iff `OnDemand = yes`.
+#[expect(clippy::struct_excessive_bools)] // independent flags, not a state enum
 pub(crate) struct OnDemand {
     pub(crate) asleep: bool,
     idle_timer: TimerHandle,
@@ -59,6 +72,20 @@ pub(crate) struct OnDemand {
     /// Start of the window in which unroutable packets are held.
     woke_at: Instant,
     held: VecDeque<Held>,
+    /// Our doorbell (`Dormant::Mine`) while asleep.
+    doorbell: Option<ConnId>,
+    /// Asleep and after a (new) doorbell: the next capable `ConnectTo`
+    /// peer to answer our handshake gets `DORMANT`.
+    racing: bool,
+    /// Peers that refused our doorbell since the last network change.
+    refused: HashSet<String>,
+    /// Whether a peer's last `ACK` to us announced `DOORBELL`; beats
+    /// what the graph says.
+    capable: HashMap<String, bool>,
+    /// A doorbell died since the last `REQ_KEEPALIVE`.
+    lost: bool,
+    /// `PONG` deadline of the keepalive `PING` on the doorbell.
+    pong_timer: TimerHandle,
 }
 
 impl OnDemand {
@@ -72,6 +99,12 @@ impl OnDemand {
             last_active: now,
             woke_at: now,
             held: VecDeque::new(),
+            doorbell: None,
+            racing: false,
+            refused: HashSet::new(),
+            capable: HashMap::new(),
+            lost: false,
+            pong_timer: timers.add(TimerWhat::OnDemandPong),
         }
     }
 
@@ -82,6 +115,13 @@ impl OnDemand {
     /// Directed unicast passed through ([`unicast`]); keeps it awake.
     pub(crate) fn note_activity(&mut self) {
         self.activity = true;
+    }
+
+    /// A peer's `ACK` told whether it can hold our doorbell.
+    pub(crate) fn learn(&mut self, name: &str, capable: bool) {
+        if self.capable.get(name) != Some(&capable) {
+            self.capable.insert(name.to_owned(), capable);
+        }
     }
 }
 
@@ -191,7 +231,9 @@ impl Daemon {
         self.timers.del(&self.keyexpire_timer);
     }
 
-    /// Arm the periodic timers and dial every outgoing slot.
+    /// Arm the periodic timers, then turn the doorbell back into our meta
+    /// connection (`AWAKE`, no handshake) or, without one, dial every
+    /// outgoing slot.
     pub(super) fn ondemand_wake(&mut self, why: &str) {
         let now = self.timers.now();
         let Some(od) = self.ondemand.as_mut() else {
@@ -205,9 +247,12 @@ impl Daemon {
         od.woke_at = now;
         od.last_active = now;
         od.activity = false;
+        od.racing = false;
+        let doorbell = od.doorbell.take();
         let check = self.idle_check_interval();
         if let Some(od) = &self.ondemand {
             self.timers.set(&od.idle_timer, check);
+            self.timers.del(&od.pong_timer);
         }
         // The ping sweep reads a long gap as host suspend and would
         // close the conns we are about to open.
@@ -219,7 +264,23 @@ impl Daemon {
             &self.keyexpire_timer,
             Duration::from_secs(u64::from(self.settings.keylifetime)),
         );
-        self.ondemand_race();
+        match doorbell.filter(|&id| {
+            self.conns
+                .get(id)
+                .is_some_and(|c| c.dormant == Dormant::Mine)
+        }) {
+            Some(id) => {
+                let conn = self.conn_mut(id);
+                conn.dormant = Dormant::No;
+                conn.last_ping_time = now;
+                let mut nw = conn.send(format_args!("{}", Request::Awake));
+                nw |= self.activate(id);
+                if nw {
+                    self.maybe_set_write_any();
+                }
+            }
+            None => self.ondemand_race(),
+        }
     }
 
     /// Dial every idle `ConnectTo` slot at once. The first to reach
@@ -300,23 +361,37 @@ impl Daemon {
         }
     }
 
-    /// Close every peer connection, park the outgoing slots and disarm
-    /// all timers. Control connections stay.
+    /// Close every peer connection but the doorbell, park the outgoing
+    /// slots and disarm all timers. Control connections stay. The meta
+    /// connection to a peer that can hold our doorbell (the `ConnectTo`
+    /// race winner first) gets `DORMANT` instead of a close; without one,
+    /// the capable candidates race for it.
     fn ondemand_sleep(&mut self) {
         log::info!(target: LOG_TARGET,
                    "No traffic for {} seconds, going to sleep", self.settings.idle_timeout);
+        let keep = self
+            .conns
+            .iter()
+            .filter(|(_, c)| c.active && c.peer_doorbell)
+            .max_by_key(|(_, c)| c.outgoing.is_some())
+            .map(|(id, _)| id);
         // Asleep first: `terminate` must not re-race. Idle slots do
         // not redial; dropping a `Backoff` handle cancels its timer.
         if let Some(od) = self.ondemand.as_mut() {
             od.asleep = true;
+            od.doorbell = None;
+            od.racing = false;
+            od.refused.clear();
         }
         for o in self.outgoings.values_mut() {
-            o.state = OutState::Idle;
+            if keep.is_none() || o.state.conn() != keep {
+                o.state = OutState::Idle;
+            }
         }
         let peers: Vec<ConnId> = self
             .conns
             .iter()
-            .filter(|(_, c)| !c.control)
+            .filter(|&(id, c)| !c.control && Some(id) != keep)
             .map(|(id, _)| id)
             .collect();
         for id in peers {
@@ -327,6 +402,313 @@ impl Daemon {
             od.held.clear();
             self.timers.del(&od.idle_timer);
             self.timers.del(&od.hold_timer);
+        }
+        match keep {
+            Some(id) => self.ondemand_ring_on(id),
+            None => self.ondemand_doorbell_race(),
+        }
+    }
+
+    /// Park the live meta conn `id` as our doorbell.
+    fn ondemand_ring_on(&mut self, id: ConnId) {
+        let conn = self.conn_mut(id);
+        let name = conn.name.clone();
+        let nw = conn.send(format_args!("{}", Request::Dormant));
+        self.park(id, Dormant::Mine);
+        if let Some(od) = self.ondemand.as_mut() {
+            od.doorbell = Some(id);
+            od.racing = false;
+        }
+        log::info!(target: LOG_TARGET, "Asking {name} to hold our doorbell");
+        if nw {
+            self.maybe_set_write_any();
+        }
+    }
+
+    /// Whether `name` can hold our doorbell: its last `ACK` to us says
+    /// so, or an edge pair in the graph carries `DOORBELL` both ways
+    /// (which only two capable ends produce, see `ConnOptions::DOORBELL`),
+    /// or we know nothing about it yet.
+    fn can_ring(&self, name: &str) -> bool {
+        if let Some(&known) = self.ondemand.as_ref().and_then(|od| od.capable.get(name)) {
+            return known;
+        }
+        // Not in the graph (we just started, or have only slept since):
+        // worth a dial, its ACK tells. In the graph, a capable node has an
+        // edge pair carrying `DOORBELL` both ways.
+        let Some(nid) = self
+            .node_ids
+            .get(name)
+            .copied()
+            .filter(|&n| !self.graph.node_edges(n).is_empty())
+        else {
+            return true;
+        };
+        let bit = ConnOptions::DOORBELL.bits();
+        self.graph
+            .node_edges(nid)
+            .iter()
+            .filter_map(|&e| self.graph.edge(e))
+            .any(|e| {
+                e.options & bit != 0
+                    && e.reverse
+                        .and_then(|r| self.graph.edge(r))
+                        .is_some_and(|r| r.options & bit != 0)
+            })
+    }
+
+    /// Asleep and in want of a doorbell: dial the idle `ConnectTo` slots
+    /// of peers that may be capable and have not refused. The first
+    /// capable one to answer the handshake gets `DORMANT`
+    /// ([`Self::ondemand_doorbell_ack`]). Also right after start.
+    pub(super) fn ondemand_doorbell_race(&mut self) {
+        let Some(od) = self.ondemand.as_ref() else {
+            return;
+        };
+        let oids: Vec<OutgoingId> = self
+            .outgoings
+            .iter()
+            .filter(|(_, o)| {
+                o.origin == OutOrigin::ConfigConnectTo
+                    && matches!(o.state, OutState::Idle)
+                    && !od.refused.contains(&o.node_name)
+                    && self.can_ring(&o.node_name)
+            })
+            .map(|(oid, _)| oid)
+            .collect();
+        let in_flight = self.outgoings.values().any(|o| {
+            o.origin == OutOrigin::ConfigConnectTo
+                && !matches!(o.state, OutState::Idle)
+                && o.state.conn() != od.doorbell
+        });
+        let racing = !oids.is_empty() || in_flight;
+        if let Some(od) = self.ondemand.as_mut() {
+            od.racing = racing;
+        }
+        if !racing {
+            log::info!(target: LOG_TARGET, "No peer to hold our doorbell");
+            return;
+        }
+        for oid in oids {
+            self.setup_outgoing_connection(oid);
+        }
+    }
+
+    /// Close `id` without redialling its slot.
+    fn ondemand_drop(&mut self, id: ConnId) {
+        if let Some(oid) = self.conns.get_mut(id).and_then(|c| c.outgoing.take())
+            && let Some(o) = self.outgoings.get_mut(oid)
+            && o.state.conn() == Some(id)
+        {
+            o.state = OutState::Idle;
+        }
+        self.terminate(id);
+    }
+
+    /// The peer's `ACK` on a conn dialled while asleep (ours is still
+    /// unsent). The first capable one while racing becomes the doorbell:
+    /// `DORMANT` is queued before our `ACK` and the other candidates and
+    /// any older doorbell are closed. Anything else is closed; `false`.
+    pub(super) fn ondemand_doorbell_ack(&mut self, id: ConnId) -> bool {
+        let Some(conn) = self.conns.get(id) else {
+            return false;
+        };
+        let name = conn.name.clone();
+        let capable = conn.peer_doorbell;
+        let Some(od) = self.ondemand.as_mut() else {
+            return false;
+        };
+        if !capable || !od.racing {
+            if !capable {
+                log::info!(target: LOG_TARGET, "{name} cannot hold a doorbell");
+            }
+            self.ondemand_drop(id);
+            if self
+                .ondemand
+                .as_ref()
+                .is_some_and(|od| od.racing && od.doorbell.is_none())
+            {
+                self.ondemand_doorbell_race();
+            }
+            return false;
+        }
+        od.racing = false;
+        let old = od.doorbell.replace(id);
+        let conn = self.conn_mut(id);
+        conn.dormant = Dormant::Mine;
+        let _nw = conn.send(format_args!("{}", Request::Dormant));
+        log::info!(target: LOG_TARGET, "Asking {name} to hold our doorbell");
+        let is_connect_to = |o: Option<OutgoingId>, outgoings: &SlotMap<OutgoingId, Outgoing>| {
+            o.and_then(|oid| outgoings.get(oid))
+                .is_some_and(|o| o.origin == OutOrigin::ConfigConnectTo)
+        };
+        let losers: Vec<ConnId> = self
+            .conns
+            .iter()
+            .filter(|&(cid, c)| {
+                cid != id && (Some(cid) == old || is_connect_to(c.outgoing, &self.outgoings))
+            })
+            .map(|(cid, _)| cid)
+            .collect();
+        for o in self.outgoings.values_mut() {
+            if o.origin == OutOrigin::ConfigConnectTo && o.state.conn() != Some(id) {
+                o.state = OutState::Idle;
+            }
+        }
+        for cid in losers {
+            if let Some(c) = self.conns.get_mut(cid) {
+                c.outgoing = None;
+            }
+            self.terminate(cid);
+        }
+        self.maybe_set_write_any();
+        true
+    }
+
+    /// The relay's answer to our `DORMANT`. A refusal closes the conn;
+    /// asleep, the next capable candidate is tried.
+    pub(super) fn ondemand_dormant_reply(&mut self, id: ConnId, code: u32) {
+        let Some(conn) = self.conns.get(id) else {
+            return;
+        };
+        let name = conn.name.clone();
+        if code == DORMANT_HELD {
+            if conn.dormant == Dormant::Mine {
+                log::info!(target: LOG_TARGET, "{name} holds our doorbell");
+            }
+            return;
+        }
+        log::info!(target: LOG_TARGET, "{name} refused to hold our doorbell");
+        let Some(od) = self.ondemand.as_mut().filter(|od| od.asleep) else {
+            self.terminate(id);
+            return;
+        };
+        od.refused.insert(name);
+        if od.doorbell == Some(id) {
+            od.doorbell = None;
+            od.racing = true;
+        }
+        self.ondemand_drop(id);
+        if self
+            .ondemand
+            .as_ref()
+            .is_some_and(|od| od.racing && od.doorbell.is_none())
+        {
+            self.ondemand_doorbell_race();
+        }
+    }
+
+    /// `WAKE` from the relay holding our doorbell.
+    pub(super) fn ondemand_rung(&mut self, id: ConnId) {
+        let Some(conn) = self.conns.get(id) else {
+            return;
+        };
+        if conn.dormant != Dormant::Mine
+            || self
+                .ondemand
+                .as_ref()
+                .is_none_or(|od| od.doorbell != Some(id))
+        {
+            return;
+        }
+        let why = format!("woken by relay {}", conn.name);
+        self.ondemand_wake(&why);
+    }
+
+    /// `terminate` hook: if `id` was our doorbell, race for another one
+    /// (the dead one's slot is already being redialled, with backoff).
+    pub(super) fn ondemand_doorbell_closed(&mut self, id: ConnId) {
+        let Some(od) = self.ondemand.as_mut() else {
+            return;
+        };
+        if od.doorbell != Some(id) {
+            return;
+        }
+        od.doorbell = None;
+        od.lost = true;
+        self.timers.del(&od.pong_timer);
+        if od.asleep {
+            log::info!(target: LOG_TARGET, "Doorbell connection lost");
+            self.ondemand_doorbell_race();
+        }
+    }
+
+    /// `REQ_RETRY` while asleep (the network changed): race the capable
+    /// candidates again, the current doorbell's peer included; the
+    /// winner replaces the old doorbell, which serves until then.
+    /// Nothing wakes and no edge appears.
+    pub(super) fn ondemand_retry(&mut self) {
+        let Some(od) = self.ondemand.as_mut() else {
+            return;
+        };
+        od.refused.clear();
+        let doorbell = od.doorbell;
+        // Dials begun on the old network may hang: start them over.
+        let stale: Vec<ConnId> = self
+            .conns
+            .iter()
+            .filter(|&(cid, c)| !c.control && Some(cid) != doorbell)
+            .map(|(cid, _)| cid)
+            .collect();
+        for cid in stale {
+            self.ondemand_drop(cid);
+        }
+        if let Some(c) = doorbell.and_then(|id| self.conns.get_mut(id)) {
+            c.outgoing = None;
+        }
+        for o in self.outgoings.values_mut() {
+            if o.origin == OutOrigin::ConfigConnectTo {
+                o.timeout = 0;
+                o.state = OutState::Idle;
+            }
+        }
+        log::info!(target: LOG_TARGET, "Network changed, looking for the closest doorbell");
+        self.ondemand_doorbell_race();
+    }
+
+    /// `REQ_KEEPALIVE`: one `PING` on the doorbell, closed if no `PONG`
+    /// within `PingTimeout`. Without a doorbell, look for one. Answers
+    /// `1` if a doorbell was lost since the last call or there is none.
+    pub(super) fn ondemand_keepalive(&mut self) -> i32 {
+        let now = self.timers.now();
+        let timeout = Duration::from_secs(u64::from(self.settings.pingtimeout));
+        let Some(od) = self.ondemand.as_mut() else {
+            return 0;
+        };
+        let lost = mem::take(&mut od.lost);
+        if !od.asleep {
+            return i32::from(lost);
+        }
+        let Some(id) = od.doorbell else {
+            if !od.racing {
+                self.ondemand_doorbell_race();
+            }
+            return 1;
+        };
+        self.timers.set(&od.pong_timer, timeout);
+        let Some(conn) = self.conns.get_mut(id) else {
+            return 1;
+        };
+        conn.pinged = true;
+        conn.last_ping_sent = Some(now);
+        if conn.send(format_args!("{}", Request::Ping)) {
+            self.maybe_set_write_any();
+        }
+        i32::from(lost)
+    }
+
+    /// The keepalive `PING` went unanswered: the doorbell is dead (a
+    /// NAT dropped its mapping, the relay vanished).
+    pub(super) fn on_ondemand_pong(&mut self) {
+        let Some(id) = self.ondemand.as_ref().and_then(|od| od.doorbell) else {
+            return;
+        };
+        if let Some(conn) = self.conns.get(id)
+            && conn.pinged
+        {
+            log::info!(target: LOG_TARGET,
+                       "{} did not answer the doorbell keepalive", conn.name);
+            self.terminate(id);
         }
     }
 
@@ -373,7 +755,12 @@ impl Daemon {
     /// direct meta connection (the `PACKET 17` path in
     /// `send_sptps_packet`); an unroutable one waits only while the
     /// first connection after waking comes up.
-    fn must_wait(&self, result: &RouteResult<NodeId>, len: usize, unroutable_ok: bool) -> bool {
+    pub(super) fn must_wait(
+        &self,
+        result: &RouteResult<NodeId>,
+        len: usize,
+        unroutable_ok: bool,
+    ) -> bool {
         match *result {
             RouteResult::Forward { to } if to != self.myself => {
                 let tunnel = self.dp.tunnels.get(&to);
@@ -389,7 +776,7 @@ impl Daemon {
     }
 
     /// Kick the key exchange a waiting packet needs.
-    fn kick_tunnel(&mut self, result: &RouteResult<NodeId>) -> bool {
+    pub(super) fn kick_tunnel(&mut self, result: &RouteResult<NodeId>) -> bool {
         match *result {
             RouteResult::Forward { to } => self.try_tx(to, true),
             _ => false,
