@@ -27,8 +27,10 @@ use crate::portmap::PortmapEvent;
 use crate::scriptworker::Job;
 use crate::tunnel;
 use std::fs;
+use tinc_crypto::os_rng;
 use tinc_proto::msg::SubnetMsg;
 use tinc_proto::{Request, Subnet};
+use tinc_sptps::Output;
 
 impl Daemon {
     /// Ping-interval timer entry point. Split into conn-sweep and
@@ -787,10 +789,9 @@ impl Daemon {
         true
     }
 
-    /// Periodic SPTPS rekey: restart every validkey tunnel via
-    /// `send_req_key`. Fresh `Sptps` (not in-band `force_kex`) so
-    /// `outseqno` and the replay window restart from zero.
-    /// Defense-in-depth behind `on_tunnel_housekeeping_tick`.
+    /// Rekeys in-band (C `sptps_force_kex`) so data keeps flowing under
+    /// the old key while the handshake travels the meta path. A rekey
+    /// still in flight from the last expiry gets a fresh session instead.
     pub(super) fn on_keyexpire(&mut self) {
         log::info!(target: "tincd", "Expiring symmetric keys");
 
@@ -804,7 +805,21 @@ impl Daemon {
 
         let mut nw = false;
         for nid in pending {
-            nw |= self.send_req_key(nid);
+            let kex = self
+                .dp
+                .tunnels
+                .get_mut(&nid)
+                .and_then(|t| t.sptps.as_deref_mut())
+                .and_then(|s| s.force_kex(&mut os_rng()).ok());
+            let Some(outs) = kex else {
+                nw |= self.send_req_key(nid);
+                continue;
+            };
+            for o in outs {
+                if let Output::Wire { record_type, bytes } = o {
+                    nw |= self.send_sptps_data(nid, record_type, &bytes).needs_write;
+                }
+            }
         }
         if nw {
             self.maybe_set_write_any();
