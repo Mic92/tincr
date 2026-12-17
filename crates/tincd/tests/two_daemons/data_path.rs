@@ -5,7 +5,6 @@ use super::common::node::has_subnet;
 use super::common::{self, Node, poll_until};
 use super::fd_tunnel::{FdPair, mk_ipv4_pkt, read_fd_nb, sockpair_datagram, write_fd};
 use std::array;
-use std::thread;
 
 /// Last four columns of a `dump nodes` (3) or `dump traffic` (13) row:
 /// `in_packets in_bytes out_packets out_bytes`.
@@ -143,14 +142,18 @@ fn unroutable_ipv6_gets_icmpv6_unreachable() {
     assert_eq!(reply[24..40], src);
 }
 
-/// `KeyExpire = 1` forces a rekey within the test; traffic must keep
-/// flowing across it.
+/// `KeyExpire = 1` rekeys every second; traffic must keep flowing
+/// across the rekeys.
 #[test]
 fn traffic_survives_key_expiry() {
     let tmp = tmp!("keyexpire");
     let pair = FdPair::new(tmp.path(), "KeyExpire = 1\n", "KeyExpire = 1\n").start();
     pair.establish_udp_key();
-    thread::sleep(Duration::from_secs(2));
+    let expiries = |node: &Node| node.log().matches("Expiring symmetric keys").count();
+    let before = expiries(&pair.alice);
+    poll_until(Duration::from_secs(5), || {
+        (expiries(&pair.alice) >= before + 2).then_some(())
+    });
     // A packet may land mid-rekey and be dropped; retry.
     let packet = mk_ipv4_pkt([10, 0, 0, 1], [10, 0, 0, 2], b"post-rekey");
     let received = poll_until(Duration::from_secs(5), || {
@@ -158,17 +161,7 @@ fn traffic_survives_key_expiry() {
         read_fd_nb(&pair.bob_dev)
     });
     assert_eq!(received, packet);
-
-    let alice_log = pair.alice.log();
-    assert!(alice_log.contains("Expiring symmetric keys"), "{alice_log}");
-    assert!(pair.bob.log().contains("Expiring symmetric keys"));
-    assert!(
-        alice_log
-            .matches("SPTPS key exchange with bob successful")
-            .count()
-            >= 2,
-        "{alice_log}"
-    );
+    assert!(expiries(&pair.bob) > 0, "{}", pair.bob.log());
 }
 
 /// Switch mode: a learned MAC that expires must be gossiped away

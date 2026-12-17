@@ -6,6 +6,7 @@ use std::time::{Duration, Instant};
 use super::common::node::has_subnet;
 use super::common::{Node, node_reachable, node_status, node_traffic, poll_until};
 use super::fd_tunnel::{mk_ipv4_pkt, read_fd_nb, sockpair_datagram, write_fd};
+use nix::sys::signal::Signal;
 use std::fs::OpenOptions;
 use std::io::Write;
 use std::iter;
@@ -340,4 +341,76 @@ fn forwarding_off_drops_transit() {
     assert!(!bob_got_transit, "mid forwarded transit:\n{mid_log}");
     assert!(mid_log.contains("Forwarding=off"), "{mid_log}");
     assert!(alice_got_unreachable, "no ICMP from mid:\n{mid_log}");
+}
+
+/// A rekey must not stop data on a working direct UDP path while its
+/// handshake is stuck behind the meta relay.
+#[test]
+fn rekey_behind_stalled_relay_keeps_data() {
+    let tmp = tmp!("rekey-stall");
+    let (alice_dev, alice_daemon_end) = sockpair_datagram();
+    let (bob_dev, bob_daemon_end) = sockpair_datagram();
+    // `PingTimeout`: freezing mid must not cost it its connections.
+    let mut alice = Node::new(tmp.path(), "alice", 0xA7)
+        .fd(alice_daemon_end.as_raw_fd())
+        .subnet("10.0.0.1/32")
+        .with_conf("KeyExpire = 5\nPingTimeout = 30\n");
+    let mut mid = Node::new(tmp.path(), "mid", 0xC7).with_conf("PingTimeout = 30\n");
+    let mut bob = Node::new(tmp.path(), "bob", 0xB7)
+        .fd(bob_daemon_end.as_raw_fd())
+        .subnet("10.0.0.2/32")
+        .with_conf("PingTimeout = 30\n");
+    start_hub(
+        &mut mid,
+        &mut alice,
+        &mut bob,
+        Some(alice_daemon_end),
+        Some(bob_daemon_end),
+        |_, _, _| {},
+    );
+
+    let mut alice_ctl = alice.ctl();
+    let packet = mk_ipv4_pkt([10, 0, 0, 1], [10, 0, 0, 2], b"across the rekey");
+    let delivered = || {
+        write_fd(&alice_dev, &packet);
+        thread::sleep(Duration::from_millis(100));
+        iter::from_fn(|| read_fd_nb(&bob_dev)).any(|received| received == packet)
+    };
+    let expiries = || alice.log().matches("Expiring symmetric keys").count();
+    let wait_for_expiry = |n: usize| {
+        poll_until(Duration::from_secs(20), || {
+            delivered();
+            (expiries() >= n).then_some(())
+        });
+    };
+
+    // Direct UDP (validkey | udp_confirmed), and the first rekey done.
+    poll_until(Duration::from_secs(20), || {
+        (delivered() && node_status(&alice_ctl.dump(3), "bob").is_some_and(|s| s & 0x82 == 0x82))
+            .then_some(())
+    });
+    wait_for_expiry(1);
+    poll_until(Duration::from_secs(5), || delivered().then_some(()));
+
+    mid.signal(Signal::SIGSTOP);
+    wait_for_expiry(2);
+    let ok = (0..10).filter(|_| delivered()).count();
+    mid.signal(Signal::SIGCONT);
+    assert!(
+        ok > 0,
+        "no packet reached bob during the stalled rekey; alice:\n{}",
+        alice.log()
+    );
+
+    // With mid back the rekey completes, so the next one is in-band
+    // again instead of a session restart.
+    wait_for_expiry(3);
+    poll_until(Duration::from_secs(5), || delivered().then_some(()));
+    let log = alice.log();
+    assert_eq!(
+        log.matches("SPTPS key exchange with bob successful")
+            .count(),
+        1,
+        "session to bob was restarted; alice:\n{log}"
+    );
 }
