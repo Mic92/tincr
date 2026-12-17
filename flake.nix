@@ -71,6 +71,9 @@
           tincr-app = (androidPkgsFor system).callPackage ./nix/android-app.nix {
             inherit (self.packages.${system}) tincd-android;
           };
+          tincr-mobile-app = (androidPkgsFor system).callPackage ./nix/tincr-mobile-app.nix {
+            inherit (self.packages.${system}) tincd-android;
+          };
         }
       );
 
@@ -102,9 +105,17 @@
           clippy = tincd.clippy;
         }
         // pkgs.lib.optionalAttrs (system == "x86_64-linux") {
-          inherit (self.packages.${system}) tincd-android tincd-android-x86_64 tincr-app;
+          inherit (self.packages.${system})
+            tincd-android
+            tincd-android-x86_64
+            tincr-app
+            tincr-mobile-app
+            ;
           android-mesh = (androidPkgsFor system).callPackage ./nix/android-mesh-check.nix {
             inherit (self.packages.${system}) tincr-app;
+          };
+          tincr-mobile = (androidPkgsFor system).callPackage ./nix/tincr-mobile-check.nix {
+            inherit (self.packages.${system}) tincr-mobile-app;
           };
         }
         // pkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {

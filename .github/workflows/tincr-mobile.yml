@@ -1,0 +1,83 @@
+# Debug APK as an artifact on every push and PR; on main also a signed
+# release APK as a GitHub release (stable asset name for Obtainium).
+# Both carry the run number as versionCode and the release key, so each
+# installs over the other.
+name: tincr-mobile
+on:
+  push:
+    paths:
+      - "tincr-mobile/**"
+      - "nix/tincr-mobile*"
+      - "nix/tincd-android.nix"
+      - "crates/**"
+      - "flake.lock"
+      - ".github/workflows/tincr-mobile.yml"
+  pull_request:
+    paths:
+      - "tincr-mobile/**"
+      - "nix/tincr-mobile*"
+      - "nix/tincd-android.nix"
+      - "crates/**"
+      - "flake.lock"
+      - ".github/workflows/tincr-mobile.yml"
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      KS_B64: ${{ secrets.TINCR_MOBILE_KEYSTORE_B64 }}
+      KS_PASS: ${{ secrets.TINCR_MOBILE_KEYSTORE_PASSWORD }}
+      KS_ALIAS: ${{ secrets.TINCR_MOBILE_KEY_ALIAS }}
+      RELEASE: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: cachix/install-nix-action@v31
+      - name: Signing key
+        if: env.KS_B64 != ''
+        run: echo "$KS_B64" | base64 -d > "$RUNNER_TEMP/release.jks"
+      - name: Build debug APK
+        run: |
+          nix build -L -o debug --impure --expr "
+            (builtins.getFlake (toString ./.)).packages.x86_64-linux.tincr-mobile-app.override {
+              versionCode = $GITHUB_RUN_NUMBER;
+            }"
+      - name: Sign debug APK
+        run: |
+          if [ -z "$KS_B64" ]; then
+            echo "::warning::No signing key (PR from a fork?): uploading the APK as built."
+            cp debug/tincr-mobile.apk tincr-mobile-debug.apk
+          else
+            nix run nixpkgs#apksigner -- sign --ks "$RUNNER_TEMP/release.jks" \
+              --ks-key-alias "$KS_ALIAS" --ks-pass env:KS_PASS \
+              --out tincr-mobile-debug.apk debug/tincr-mobile.apk
+          fi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: tincr-mobile-debug-${{ github.run_number }}
+          path: tincr-mobile-debug.apk
+      - name: Build release APK
+        if: env.RELEASE == 'true'
+        run: |
+          nix build -L -o release --impure --expr "
+            (builtins.getFlake (toString ./.)).packages.x86_64-linux.tincr-mobile-app.override {
+              release = true;
+              versionCode = $GITHUB_RUN_NUMBER;
+            }"
+      - name: Sign release APK
+        if: env.RELEASE == 'true'
+        run: |
+          nix run nixpkgs#apksigner -- sign --ks "$RUNNER_TEMP/release.jks" \
+            --ks-key-alias "$KS_ALIAS" --ks-pass env:KS_PASS \
+            --out tincr-mobile.apk release/tincr-mobile.apk
+          nix run nixpkgs#apksigner -- verify --print-certs tincr-mobile.apk | tee verify.txt
+          grep -q 'Signer.*certificate DN' verify.txt
+      - name: Publish release
+        if: env.RELEASE == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "tincr-mobile-v$GITHUB_RUN_NUMBER" tincr-mobile.apk \
+            --target "$GITHUB_SHA" --latest \
+            --title "tincr-mobile v$GITHUB_RUN_NUMBER" \
+            --notes "Built from $GITHUB_SHA."
