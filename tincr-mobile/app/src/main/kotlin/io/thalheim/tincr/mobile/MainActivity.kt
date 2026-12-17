@@ -40,12 +40,18 @@ class MainActivity : Activity() {
     private lateinit var peers: EditText
     private lateinit var idle: EditText
     private lateinit var message: TextView
+    private lateinit var hint: TextView
+    private lateinit var vpnSettings: Button
 
     // Outcome of the last import; wins over the status-derived hint.
     private var note: String? = null
 
     // The VPN consent dialog is up or just answered; resolved in onResume.
     private var consentPending = false
+
+    // Consent came back denied; Android also does that, without showing the
+    // dialog, while another app is the Always-on VPN. Cleared on the next try.
+    private var denied = false
 
     // One control session while visible, closed in onPause.
     private val ctl by lazy { TincCtl(settings.dir) }
@@ -54,7 +60,8 @@ class MainActivity : Activity() {
         override fun run() {
             val s = Status.query(ctl)
             val hasConfig = File(settings.dir, "tinc.conf").isFile
-            runOnUiThread { show(s, hasConfig) }
+            val lockdown = OnDemandService.lockdown
+            runOnUiThread { show(s, hasConfig, lockdown) }
             val steady = s == Status.Off || s == Status.Sleeping || s is Status.Connected
             bg.postDelayed(this, if (steady) POLL_STEADY_MS else POLL_FAST_MS)
         }
@@ -80,6 +87,15 @@ class MainActivity : Activity() {
             inputType = InputType.TYPE_CLASS_NUMBER
         }
         message = TextView(this)
+        hint = TextView(this).apply {
+            setPadding(0, pad, 0, 0)
+            visibility = View.GONE
+        }
+        vpnSettings = Button(this).apply {
+            text = "Open VPN settings"
+            visibility = View.GONE
+            setOnClickListener { startActivity(Intent(android.provider.Settings.ACTION_VPN_SETTINGS)) }
+        }
         val importButton = Button(this).apply {
             text = "Import config (zip)"
             setOnClickListener { pickZip() }
@@ -88,7 +104,7 @@ class MainActivity : Activity() {
             orientation = LinearLayout.VERTICAL
             setPadding(pad, pad, pad, pad)
             listOf(
-                status, toggle, label("Peers to dial (closest wins)", pad), peers,
+                status, toggle, hint, vpnSettings, label("Peers to dial (closest wins)", pad), peers,
                 label("Idle timeout (minutes)", pad), idle, importButton, message,
             ).forEach { addView(it) }
         }
@@ -131,11 +147,26 @@ class MainActivity : Activity() {
         super.onDestroy()
     }
 
-    private fun show(s: Status, hasConfig: Boolean) {
+    private fun show(s: Status, hasConfig: Boolean, lockdown: Boolean) {
         status.text = if (consentPending) "Waiting for VPN permission…" else s.label
         toggle.isChecked = consentPending || (s != Status.Off && s != Status.Stopping)
         message.text = note ?: OnDemandService.error ?: OnDemandService.notice
             ?: if (hasConfig) "" else "No config imported yet."
+        showHint(lockdown)
+    }
+
+    // Both are Android settings only the user can change.
+    private fun showHint(lockdown: Boolean) {
+        val text = when {
+            lockdown -> "Block connections without VPN is on: only the VPN's networks will work. " +
+                "Turn it off in VPN settings to keep the rest of your internet."
+            denied -> "If no permission dialog appeared, another app is probably set as " +
+                "Always-on VPN. Turn that off in VPN settings, then try again."
+            else -> null
+        }
+        hint.text = text
+        hint.visibility = if (text == null) View.GONE else View.VISIBLE
+        vpnSettings.visibility = hint.visibility
     }
 
     // The service applies start/stop asynchronously; look again shortly.
@@ -152,6 +183,7 @@ class MainActivity : Activity() {
 
     private fun switchOn() {
         save()
+        denied = false
         val consent = VpnService.prepare(this)
         if (consent == null) return start()
         Log.i(TAG, "asking for VPN consent")
@@ -171,7 +203,9 @@ class MainActivity : Activity() {
         } else {
             Log.i(TAG, "VPN consent not granted")
             toggle.isChecked = false
+            denied = true
             setNote("VPN permission not granted.")
+            showHint(false)
         }
     }
 

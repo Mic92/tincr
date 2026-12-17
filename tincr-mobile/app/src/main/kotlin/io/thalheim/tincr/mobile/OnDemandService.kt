@@ -46,6 +46,14 @@ class OnDemandService : VpnService() {
         var notice: String? = null
             private set
 
+        @Volatile
+        private var instance: OnDemandService? = null
+
+        // Always-on with "Block connections without VPN": traffic outside the
+        // VPN's routes is dropped. Only a live service can ask.
+        val lockdown: Boolean
+            get() = instance?.isLockdownEnabled == true
+
         fun start(context: Context) {
             Log.i(TAG, "switching on")
             context.startForegroundService(Intent(context, OnDemandService::class.java))
@@ -62,6 +70,11 @@ class OnDemandService : VpnService() {
     @Volatile
     private var fdServer: TunFdServer? = null
     private var netCallback: ConnectivityManager.NetworkCallback? = null
+
+    override fun onCreate() {
+        super.onCreate()
+        instance = this
+    }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (intent?.action == ACTION_STOP) {
@@ -88,6 +101,7 @@ class OnDemandService : VpnService() {
     override fun onRevoke() = turnOff(null, "VPN permission revoked")
 
     override fun onDestroy() {
+        instance = null
         worker.execute {
             if (daemon != null) {
                 stopVpn()
