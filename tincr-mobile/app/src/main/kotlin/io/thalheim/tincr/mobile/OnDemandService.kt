@@ -13,6 +13,7 @@ import android.net.NetworkCapabilities
 import android.net.NetworkRequest
 import android.net.VpnService
 import android.os.ParcelFileDescriptor
+import android.os.PowerManager
 import android.util.Log
 import java.io.File
 import java.io.IOException
@@ -71,6 +72,14 @@ class OnDemandService : VpnService() {
     private var fdServer: TunFdServer? = null
     private var netCallback: ConnectivityManager.NetworkCallback? = null
 
+    @Volatile
+    private var keepalive: Keepalive? = null
+    private val wakeLock by lazy {
+        getSystemService(PowerManager::class.java)
+            .newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "tincr:wake")
+            .apply { setReferenceCounted(false) }
+    }
+
     override fun onCreate() {
         super.onCreate()
         instance = this
@@ -80,6 +89,17 @@ class OnDemandService : VpnService() {
         if (intent?.action == ACTION_STOP) {
             turnOff(startId, null)
             return START_NOT_STICKY
+        }
+        if (intent?.action == Keepalive.ACTION) {
+            val k = keepalive
+            if (k != null) {
+                thread(name = "tincr-keepalive") { k.fire() }
+                return START_STICKY
+            }
+            // Switching off cancels the alarm, so it only fires without a
+            // keepalive when Android killed the process while on (low memory)
+            // and did not restart the service: start the VPN again.
+            Log.i(TAG, "keepalive alarm found the VPN gone, starting it again")
         }
         Log.i(TAG, "start command")
         // Refused e.g. while the VPN grant is not visible to the FGS check yet:
@@ -148,7 +168,9 @@ class OnDemandService : VpnService() {
             notice = null
             emptyList()
         }
-        runner.start(options) { code ->
+        // A wake (by our own traffic or the relay's doorbell) holds the CPU
+        // for the few seconds the meta connection takes to come up.
+        runner.start(options, onWake = { wakeLock.acquire(10_000) }) { code ->
             worker.execute { if (daemon === runner) fail(null, "tincd exited ($code)") }
         }
         val served = server.serveOnce(30_000) { runner.alive }
@@ -157,6 +179,7 @@ class OnDemandService : VpnService() {
         if (stopping) return
         if (!served) return fail(startId, "tincd did not take the tun device")
         watchNetwork(dir)
+        keepalive = Keepalive(this, dir).also { it.schedule() }
     }
 
     private fun establish(config: NetworkConfig): ParcelFileDescriptor? =
@@ -173,7 +196,8 @@ class OnDemandService : VpnService() {
             }
             .establish()
 
-    // On network change let tincd redial past its backoff; a no-op while it sleeps.
+    // On network change let tincd redial past its backoff (asleep, it moves its
+    // doorbell to the closest relay).
     private fun watchNetwork(dir: File) {
         val cb = object : ConnectivityManager.NetworkCallback() {
             override fun onAvailable(network: Network) {
@@ -209,6 +233,8 @@ class OnDemandService : VpnService() {
     }
 
     private fun stopVpn() {
+        keepalive?.cancel()
+        keepalive = null
         netCallback?.let { getSystemService(ConnectivityManager::class.java).unregisterNetworkCallback(it) }
         netCallback = null
         fdServer?.close()

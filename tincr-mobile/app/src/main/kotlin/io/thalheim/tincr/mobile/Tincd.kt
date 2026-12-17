@@ -17,9 +17,10 @@ class Tincd(context: Context, private val dir: File) {
     val alive: Boolean
         get() = process?.isAlive == true
 
-    // `options` become `-o KEY=VALUE` (they beat the config files).
-    // onExit runs on the log thread once tincd is gone, whoever stopped it.
-    fun start(options: List<String> = emptyList(), onExit: (Int) -> Unit) {
+    // `options` become `-o KEY=VALUE` (they beat the config files). onWake runs
+    // on the log thread for each "Waking up" line; onExit there once tincd is
+    // gone, whoever stopped it.
+    fun start(options: List<String> = emptyList(), onWake: () -> Unit = {}, onExit: (Int) -> Unit) {
         reap(dir)
         val pb = ProcessBuilder(
             listOf(
@@ -33,7 +34,10 @@ class Tincd(context: Context, private val dir: File) {
         val p = pb.start()
         process = p
         thread(name = "tincd-log", isDaemon = true) {
-            p.inputStream.bufferedReader().forEachLine { Log.w(TAG, it) }
+            p.inputStream.bufferedReader().forEachLine {
+                Log.w(TAG, it)
+                if ("Waking up" in it) onWake()
+            }
             onExit(p.waitFor())
         }
     }

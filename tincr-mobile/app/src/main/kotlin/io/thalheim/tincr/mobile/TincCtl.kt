@@ -17,6 +17,8 @@ class TincCtl(private val dir: File) : Closeable {
         const val REQ_STOP = 0
         const val REQ_DUMP_CONNECTIONS = 6
         const val REQ_RETRY = 10
+        // Acked 0 if tincd's doorbell stayed up since the previous call.
+        const val REQ_KEEPALIVE = 18
         private const val STATUS_ACTIVE = 1 shl 1
         private const val STATUS_CONTROL = 1 shl 9
         private const val STATUS_DORMANT = 1 shl 20
