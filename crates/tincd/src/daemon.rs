@@ -34,6 +34,7 @@ use crate::{icmp, mac_lease, route_mac};
 
 mod autoconnect;
 mod connect;
+mod dns_forward;
 mod dp;
 mod dump;
 mod gossip;
@@ -118,6 +119,8 @@ pub enum IoWhat {
     Udp(u8),
     /// Shard worker punt eventfd (index into the worker vec).
     ShardPunt(u8),
+    /// `DNSForward` socket: 0 = IPv4, 1 = IPv6.
+    DnsUpstream(u8),
 }
 
 /// Timer dispatch tags.
@@ -299,6 +302,8 @@ pub struct Daemon {
     /// re-running that mid-daemon is the same can-of-worms as
     /// `DeviceType` reload.
     pub(crate) dns: Option<DnsConfig>,
+    /// `DNSForward` sockets and queries in flight.
+    pub(crate) dns_fwd: dns_forward::DnsForward,
 
     /// Anti-loop dedup for flooded ADD/DEL messages. Handlers call `seen.check(body)`
     /// before processing; `true` → dup, drop silently.
@@ -854,6 +859,9 @@ impl Daemon {
 
                     IoWhat::ShardPunt(k) => {
                         self.on_shard_punt(k);
+                    }
+                    IoWhat::DnsUpstream(i) => {
+                        self.on_dns_upstream(i);
                     }
                 }
             }

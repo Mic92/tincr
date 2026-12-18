@@ -73,8 +73,11 @@ impl Daemon {
         }
 
         let result = self.route_ip(data);
+        // Anything else to `DNSAddress` (TCP fallback, other ports) takes the
+        // normal route but must not wake an `OnDemand` daemon either.
         if from.is_none()
             && self.ondemand.is_some()
+            && !self.dns.as_ref().is_some_and(|c| dns::to_dns_addr(data, c))
             && self.ondemand_intercept(&result, data, &mut nw)
         {
             return nw;
@@ -598,59 +601,35 @@ impl Daemon {
     }
 
     /// DNS stub TUN intercept (Rust-only): `true` if `data` was a DNS query to the
-    /// magic IP and a reply was written, so the caller skips `route()`; `false`
-    /// after ~5 byte compares otherwise. The caller has checked
-    /// `self.dns.is_some()`; the take/put-back avoids the borrow conflict with
-    /// `device.write(&self)` and moves only two `Option<IpAddr>` and a
-    /// `String`.
+    /// magic IP, now answered, forwarded (`DNSForward`) or dropped, so the caller
+    /// skips `route()`; `false` after ~5 byte compares otherwise. The caller has
+    /// checked `self.dns.is_some()`; the take/put-back avoids the borrow conflict
+    /// with `device.write(&self)`. Never wakes `OnDemand` or counts as activity.
     fn try_dns_intercept(&mut self, data: &[u8]) -> bool {
         let Some(cfg) = self.dns.take() else {
             return false;
         };
-        // v4 path. `match_v4` does the full eth+IP+UDP+port check;
-        // None means "not for us" — fall through to v6 then route().
-        let hit = if let Some(dns_ip) = cfg.dns_addr4
-            && let Some((src, sport, dns)) = dns::match_v4(data, dns_ip)
-        {
-            let Some(reply) = dns::answer(dns, &cfg, &self.subnets, &self.name) else {
-                // Malformed past header recovery (truncated ID, or
-                // QR bit set = reflection attempt). Drop silently.
-                // not route() — it'd Forward{to:myself} (the magic IP
-                // is on the TUN), and the kernel would ICMP port-
-                // unreachable, leaking that something's there.
-                self.dns = Some(cfg);
-                return true;
-            };
-            let frame = dns::wrap_v4(data, &reply, dns_ip, src, sport);
-            log::debug!(target: "tincd::dns",
-                        "reply {} bytes to {src}:{sport}", reply.len());
-            if let Err(e) = self.device.write(&frame) {
-                log::debug!(target: "tincd::dns",
-                            "device write failed: {e}");
-            }
-            true
-        }
-        // v6 path. Same shape; UDP checksum is mandatory here
-        // (RFC 8200 §8.1) — wrap_v6 always computes it.
-        else if let Some(dns_ip) = cfg.dns_addr6
-            && let Some((src, sport, dns)) = dns::match_v6(data, &dns_ip)
-        {
-            let Some(reply) = dns::answer(dns, &cfg, &self.subnets, &self.name) else {
-                self.dns = Some(cfg);
-                return true;
-            };
-            let frame = dns::wrap_v6(data, &reply, &dns_ip, &src, sport);
-            log::debug!(target: "tincd::dns",
-                        "reply {} bytes to [{src}]:{sport}", reply.len());
-            if let Err(e) = self.device.write(&frame) {
-                log::debug!(target: "tincd::dns",
-                            "device write failed: {e}");
-            }
-            true
-        } else {
-            false
+        // `match_query` does the full eth+IP+UDP+port check.
+        let Some((client, query)) = dns::match_query(data, &cfg) else {
+            self.dns = Some(cfg);
+            return false;
         };
+        if !cfg.forward.is_empty() && !dns::owns(query, &cfg, &self.subnets) {
+            self.dns_forward(&cfg.forward, data, client, query);
+        } else if let Some(reply) = dns::answer(query, &cfg, &self.subnets, &self.name) {
+            log::debug!(target: "tincd::dns",
+                        "reply {} bytes to {client:?}", reply.len());
+            // UDP checksum included, mandatory for IPv6 (RFC 8200 §8.1).
+            if let Err(e) = self.device.write(&client.wrap(data, &reply)) {
+                log::debug!(target: "tincd::dns",
+                            "device write failed: {e}");
+            }
+        }
+        // `answer` None: malformed past header recovery (truncated ID, or QR bit
+        // set = reflection attempt). Dropped silently, not route()d: it'd
+        // Forward{to:myself} (the magic IP is on the TUN), and the kernel would
+        // ICMP port-unreachable, leaking that something's there.
         self.dns = Some(cfg);
-        hit
+        true
     }
 }
