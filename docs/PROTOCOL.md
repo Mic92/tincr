@@ -253,7 +253,24 @@ the entire extension mechanism. tincr uses it in three places —
   measure;
 
 — and a C tinc node parses the part it understands and ignores the
-rest. No version negotiation, no capability bits, no flag day.
+rest. No version negotiation and no flag day.
+
+There is one capability bit. A tincr node that can hold doorbells for
+sleeping `OnDemand` nodes sets `0x00800000` in its `ACK` options. It
+sticks to the connection, and so to the `ADD_EDGE` options of its edge,
+only when both ends set it, so an edge pair carrying it in both
+directions marks two capable nodes. C tinc ORs the peer's options into
+its own edge but never sets the bit itself, so such a pair never forms
+with a C node. A sleeping node uses this to decide whom it may send the
+three tincr-only requests below. Nobody else ever receives them.
+
+| Message (number)  | Purpose                                                                          |
+| ----------------- | -------------------------------------------------------------------------------- |
+| `DORMANT` (66)    | Sleeper → relay: keep this connection as my doorbell. On a live connection, or on a fresh one right before the sleeper's `ACK`, so it never becomes active (no edge, no state dump). The relay answers `DORMANT 0` (held) or `DORMANT 1` (refused; the sleeper closes). While held, the relay announces the sleeper's subnets as its own at weight + 1000. |
+| `WAKE` (67)       | Relay → sleeper: directed unicast for you is waiting here.                       |
+| `AWAKE` (68)      | Sleeper → relay: the doorbell is an ordinary meta connection again; both ends add their edge and exchange state as after `ACK`. |
+
+See [`design/ondemand.md`](design/ondemand.md).
 
 A separate `ID`-line form, with a hash in place of the name, drives
 the invitation protocol: a fresh node connects with an invite cookie

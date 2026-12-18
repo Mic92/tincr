@@ -102,6 +102,9 @@ const OPTION_PMTU_DISCOVERY: u32 = 0x0004;
 /// Clamp TCP MSS option in forwarded packets to fit the discovered
 /// PMTU. Avoids fragmentation.
 const OPTION_CLAMP_MSS: u32 = 0x0008;
+/// tincr: holds doorbells of sleeping `OnDemand` nodes. On an edge only
+/// when both ends announce it.
+const OPTION_DOORBELL: u32 = 0x0080_0000;
 
 /// Top 8 bits of options carry the protocol minor version. Format
 /// is `PROT_MAJOR.minor`.
@@ -269,6 +272,7 @@ impl NodeInfo {
             (OPTION_TCPONLY, " tcponly"),
             (OPTION_PMTU_DISCOVERY, " pmtu_discovery"),
             (OPTION_CLAMP_MSS, " clamp_mss"),
+            (OPTION_DOORBELL, " doorbell"),
         ] {
             if row.options & bit != 0 {
                 out.push_str(label);

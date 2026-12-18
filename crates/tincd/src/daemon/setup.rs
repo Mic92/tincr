@@ -30,7 +30,7 @@ use tinc_proto::Subnet;
 use crate::clock;
 use crate::compress;
 use crate::control::{ControlSocket, generate_cookie, write_pidfile};
-use crate::dispatch::myself_options_from_config;
+use crate::dispatch::{ConnOptions, myself_options_from_config};
 #[cfg(not(any(target_os = "linux", target_os = "android", target_os = "macos")))]
 use crate::egress::Portable;
 use crate::egress::UdpEgress;
@@ -50,6 +50,7 @@ use crate::subnet_tree::SubnetTree;
 
 use super::DataPlane;
 use super::dns_forward::DnsForward;
+use super::dormant::Doorbells;
 use super::intervals::HOUSEKEEP_SWEEP;
 use super::intervals::PERIODIC_TICK;
 use super::ondemand::OnDemand;
@@ -928,6 +929,7 @@ impl Daemon {
         }
 
         let ondemand = settings.on_demand.then(|| OnDemand::new(&mut timers));
+        let doorbells = Doorbells::new(&mut timers);
 
         log::info!(target: "tincd", "Ready");
 
@@ -948,7 +950,13 @@ impl Daemon {
             confbase: confbase.to_path_buf(),
             hosts,
             cmdline_conf: cmdline_conf.clone(),
-            myself_options: myself_options_from_config(&config),
+            // Every router-mode node can hold doorbells, except an
+            // `OnDemand` one: it closes its connections when it sleeps.
+            myself_options: if settings.on_demand || settings.routing_mode != RoutingMode::Router {
+                myself_options_from_config(&config)
+            } else {
+                myself_options_from_config(&config) | ConnOptions::DOORBELL
+            },
             my_udp_port,
             graph,
             node_ids,
@@ -1021,6 +1029,7 @@ impl Daemon {
             shards: shard_runtime,
             tunnel_handles: IntHashMap::default(),
             ondemand,
+            doorbells,
         };
 
         // proxy host pre-resolve. Non-blocking; literal IPs
@@ -1036,6 +1045,10 @@ impl Daemon {
             daemon.add_outgoing(peer, OutOrigin::ConfigConnectTo);
         }
         daemon.load_all_nodes();
+        // Reachable from outside right away: park a doorbell without waking.
+        if daemon.ondemand.is_some() {
+            daemon.ondemand_doorbell_race();
+        }
 
         // tinc-up
         // The script typically does `ip addr add` / `ip link set up`

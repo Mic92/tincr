@@ -274,6 +274,39 @@ pub(crate) struct Connection {
     pub log_level: Option<log::Level>,
     /// Gossip re-forward rate limit; checked in `forward_request`.
     pub flood: FloodLimiter,
+    /// Doorbell role (`docs/design/ondemand.md`). A dormant conn is
+    /// not `active`: no edge, no gossip, no `PING` from the relay.
+    pub dormant: Dormant,
+    /// `OnDemand` asleep at `HandshakeDone`: our `ACK` waits for the
+    /// peer's, which decides whether this conn becomes the doorbell.
+    pub ack_deferred: bool,
+    /// The peer's `ACK` port and weight, kept for activating the conn
+    /// after a dormant spell.
+    pub his_udp_port: u16,
+    pub his_weight: i32,
+    /// The peer's `ACK` announced `ConnOptions::DOORBELL`.
+    pub peer_doorbell: bool,
+}
+
+/// Doorbell role of a meta connection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum Dormant {
+    #[default]
+    No,
+    /// Relay: `DORMANT` arrived before the peer's `ACK`.
+    Asked,
+    /// Relay: holding this sleeper's doorbell.
+    Held,
+    /// `OnDemand` sleeper: our doorbell (`DORMANT` sent).
+    Mine,
+}
+
+impl Dormant {
+    /// Past the handshake and parked as a doorbell, on either end.
+    #[must_use]
+    pub(crate) const fn parked(self) -> bool {
+        matches!(self, Self::Held | Self::Mine)
+    }
 }
 
 /// Events from one `feed()`. Order matters: an `ADD_EDGE` before a
@@ -354,6 +387,11 @@ impl Connection {
             sptps_kex: tinc_sptps::SptpsKex::default(),
             log_level: None,
             flood: FloodLimiter::new(),
+            dormant: Dormant::No,
+            ack_deferred: false,
+            his_udp_port: 0,
+            his_weight: 0,
+            peer_doorbell: false,
         }
     }
 
@@ -421,7 +459,7 @@ impl Connection {
 
     /// `dump connections` status word, bit-compatible with C tinc's
     /// packed `connection_status_t`: 0=pinged, 1=active, 2=connecting,
-    /// 9=control, 10=pcap, 11=log.
+    /// 9=control, 10=pcap, 11=log; tincr's 20=dormant (a doorbell).
     #[must_use]
     pub(crate) const fn status_value(&self) -> u32 {
         let mut v = 0u32;
@@ -443,6 +481,9 @@ impl Connection {
         }
         if self.pcap {
             v |= 1 << 10;
+        }
+        if self.dormant.parked() {
+            v |= 1 << 20;
         }
         v
     }

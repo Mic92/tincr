@@ -250,7 +250,21 @@ After
 .Va IdleTimeout
 seconds without directed unicast traffic all meta connections are closed and no
 timers stay armed, so an idle daemon causes no wakeups and no packets.
-Traffic towards a sleeping node does not wake it.
+The one exception is a doorbell: the meta connection to a peer that
+announces it can hold one (any other tincr node in router mode that is not
+itself
+.Va OnDemand )
+is parked instead of closed, or, without such a connection, the capable
+.Va ConnectTo
+peers are raced for it.
+While the node sleeps that peer stands in for its subnets, and directed
+unicast towards them is held there and wakes the node over the doorbell,
+which then becomes its meta connection again without a new handshake.
+Multicast and broadcast never wake it.
+Without a doorbell, traffic towards a sleeping node does not wake it.
+.Ic tinc retry
+(a network change) moves the doorbell to the closest capable peer without
+waking the node.
 Router mode only; implies
 .Va Shards
 = 1 unless set.

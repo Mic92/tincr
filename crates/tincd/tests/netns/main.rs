@@ -14,6 +14,7 @@ mod autoconnect_shortcut;
 mod bpf_steer;
 mod chaos;
 mod crossimpl;
+mod doorbell;
 mod nat_hub;
 mod ondemand;
 mod ping;

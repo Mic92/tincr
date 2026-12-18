@@ -56,8 +56,8 @@ fn ack_activates_connection_and_subnet_gossip_applies() {
     assert_ne!(udp_port, 0);
     let weight_ms: i32 = fields[2].parse().expect("weight");
     assert!((0..5000).contains(&weight_ms), "weight: {weight_ms}");
-    // PMTU | CLAMP with protocol minor 7 in the top byte.
-    assert_eq!(u32::from_str_radix(fields[3], 16).unwrap(), 0x0700_000c);
+    // PMTU | CLAMP | DOORBELL with protocol minor 7 in the top byte.
+    assert_eq!(u32::from_str_radix(fields[3], 16).unwrap(), 0x0780_000c);
 
     activate(&mut peer);
 
